@@ -78,6 +78,10 @@ namespace raft {
       typedef checkpoint_header value_type;
       typedef const value_type * const_arg_type;
     
+      // This is a little annoying, sometimes checkpoint headers are nested
+      // object (e.g. append_checkpoint_chunk_request message) and sometimes
+      // are root objects (e.g. when reading a checkpoint file or creating a new
+      // checkpoint).   We have to be able to access them both ways.
       static uint64_t index(const_arg_type cr)
       {
 	return cr->configuration.index;
@@ -97,6 +101,26 @@ namespace raft {
       static uint64_t last_log_entry_cluster_time(const_arg_type cr)
       {
 	return cr->last_log_entry_cluster_time;
+      }
+      static uint64_t log_entry_index_end(const std::pair<const_arg_type, raft::util::call_on_delete> * msg)
+      {
+	return log_entry_index_end(msg->first);
+      }
+      static uint64_t last_log_entry_term(const std::pair<const_arg_type, raft::util::call_on_delete> * msg)
+      {
+	return last_log_entry_term(msg->first);
+      }
+      static uint64_t last_log_entry_cluster_time(const std::pair<const_arg_type, raft::util::call_on_delete> * msg)
+      {
+	return last_log_entry_cluster_time(msg->first);
+      }
+      static uint64_t index(const std::pair<const_arg_type, raft::util::call_on_delete> * msg)
+      {
+	return index(msg->first);
+      }
+      static const configuration_description & configuration(const std::pair<const_arg_type, raft::util::call_on_delete> * msg)
+      {
+	return configuration(msg->first);
       }
       static std::pair<const_arg_type, raft::util::call_on_delete> build(uint64_t log_entry_index_end,
                                                                          uint64_t last_log_entry_term,

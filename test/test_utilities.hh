@@ -12,8 +12,9 @@
 #include "boost/test/test_tools.hpp"
 #include "boost/variant.hpp"
 
-#include "native/messages.hh"
+#include "log.hh"
 #include "flatbuffers/raft_flatbuffer_messages.hh"
+#include "native/messages.hh"
 #include "protocol.hh"
 #include "util/builder_communicator.hh"
 
@@ -346,28 +347,66 @@ namespace raft {
       };
     };
 
-    struct log_header_write_test : public raft::log_header_write
+    struct log_header_write_test
     {
       uint64_t current_term_ = std::numeric_limits<uint64_t>::max();
       uint64_t voted_for_ = std::numeric_limits<uint64_t>::max();
+      uint64_t start_index_ = std::numeric_limits<uint64_t>::max();
+      std::function<void(std::chrono::steady_clock::time_point)> callback_;
+      std::function<void(std::chrono::steady_clock::time_point)> truncate_prefix_completion_;
+      std::function<void(std::chrono::steady_clock::time_point)> truncate_suffix_completion_;
 
-      void async_write_log_header(uint64_t current_term, uint64_t voted_for) override
+      template<typename _Callback>
+      void sync_header(uint64_t current_term, uint64_t voted_for, uint64_t start_index,_Callback && cb)
       {
         current_term_ = current_term;
         voted_for_ = voted_for;
+        start_index_ = start_index;
+        callback_ = std::move(cb);
+      }
+
+      template<typename _Callback>
+      void truncate_prefix(uint64_t idx, _Callback && cb)
+      {
+        start_index_ = idx;
+        truncate_prefix_completion_ = std::move(cb);
+      }
+
+      template<typename _Callback>
+      void truncate_suffix(uint64_t idx, _Callback && cb)
+      {        
+        truncate_suffix_completion_ = std::move(cb);
+      }
+
+      template<typename _Callback>
+      void clear(uint64_t idx, _Callback && cb)
+      {
+        start_index_ = idx;
+        callback_ = std::move(cb);
       }
 
       bool empty() const
       {
         return current_term_ == std::numeric_limits<uint64_t>::max() &&
-          voted_for_ == std::numeric_limits<uint64_t>::max();
+          voted_for_ == std::numeric_limits<uint64_t>::max() &&
+          start_index_ == std::numeric_limits<uint64_t>::max();
       }
 
       void reset()
       {
         current_term_ = std::numeric_limits<uint64_t>::max();
         voted_for_ = std::numeric_limits<uint64_t>::max();
+        start_index_ = std::numeric_limits<uint64_t>::max();
       }
+    };
+
+    struct in_memory_log_metafunction
+    {
+      template <typename _LogEntry, typename _LogEntryTraits>
+      struct apply
+      {
+        typedef raft::in_memory_log<_LogEntry, _LogEntryTraits, log_header_write_test> type;
+      };
     };
 
     inline int32_t string_slice_compare(std::string_view str, raft::slice && sl)
@@ -476,23 +515,40 @@ namespace raft {
       typedef typename _TestType::builders_type::linearizable_command_request_builder_type linearizable_command_request_builder;
       typedef typename _TestType::builders_type::open_session_request_builder_type open_session_request_builder;
       typedef typename _TestType::serialization_type serialization_type;
-      typedef raft::protocol<generic_communicator_metafunction, in_memory_checkpoint_metafunction, typename _TestType::messages_type> raft_type;
+      typedef raft::protocol<generic_communicator_metafunction,
+                             in_memory_checkpoint_metafunction,
+                             in_memory_log_metafunction,
+                             typename _TestType::messages_type> raft_type;
       typedef client<typename _TestType::messages_type> client_type;
       std::size_t cluster_size;
       typename raft_type::communicator_type comm;
       client_type c;
+      log_header_write_test log_header_write_;
       typename raft_type::log_type l;
       typename raft_type::checkpoint_data_store_type store;
       std::shared_ptr<typename raft_type::configuration_manager_type> cm;
       std::shared_ptr<raft_type> protocol;
       append_checkpoint_chunk_request_arg_type five_servers;
-      log_header_write_test log_header_write_;
       std::vector<uint8_t> checkpoint_load_state;
 
       uint64_t initial_cluster_time;
       std::chrono::time_point<std::chrono::steady_clock> now;
 
       // append_checkpoint_chunk_request_arg_type six_servers;
+      template<typename _Builder>
+      static void add_servers(_Builder b, std::size_t begin, std::size_t end)
+      {
+	for(; begin!=end; ++begin) {
+	  b.server().id(begin).address((boost::format("192.168.1.%1%") % (begin+1)).str().c_str());
+	}
+      }
+      template<typename _Builder>
+      static void add_servers(_Builder b, std::size_t num_servers)
+      {
+	for(std::size_t i=0; i<num_servers; ++i) {
+	  b.server().id(i).address((boost::format("192.168.1.%1%") % (i+1)).str().c_str());
+	}
+      }
       template<typename _Builder>
       static void add_five_servers(_Builder b)
       {
@@ -516,14 +572,13 @@ namespace raft {
       RaftTestFixtureBase(TestFixtureInitialization init=TestFixtureInitialization::CHECKPOINT)
         :
         cluster_size(5),
+        l(log_header_write_),
         cm(new typename raft_type::configuration_manager_type(0)),
         initial_cluster_time(0),
         now(std::chrono::steady_clock::now())
       {
         // Most of the checkpoint tests expect this block size
         store.block_size(2);
-        // Glue log to log_header_write
-        l.set_log_header_writer(&log_header_write_);
     
         if (init == TestFixtureInitialization::CHECKPOINT) {
           // Builder interface only supports creating a checkpoint header in the context of an append_checkpoint_chunk message
@@ -568,7 +623,12 @@ namespace raft {
             cb.to();
           }
           l.append(leb.finish());
-          l.update_header(0, raft_type::INVALID_PEER_ID());
+          l.update_header(0, raft::INVALID_PEER_ID);
+
+          // Make sure the config manager is in sync with the configuration descriptions
+          // in the log
+          cm->add_logged_description(l.index_begin(), l.entry(l.index_begin()), now); 
+          
           protocol.reset(new raft_type(comm, l, store, *cm.get(), now));
           bool restored = false;
           protocol->start(now, [&restored](std::chrono::time_point<std::chrono::steady_clock> clock_now){ BOOST_TEST(!restored); restored = true; });
@@ -587,7 +647,7 @@ namespace raft {
           BOOST_CHECK_EQUAL(1U, l.index_end());
           BOOST_CHECK_EQUAL(initial_cluster_time, l.last_entry_cluster_time());
         } else if (init == TestFixtureInitialization::EMPTY) {
-          l.update_header(0, raft_type::INVALID_PEER_ID());
+          l.update_header(0, raft::INVALID_PEER_ID);
           protocol.reset(new raft_type(comm, l, store, *cm.get(), now));
           bool restored = false;
           protocol->start(now, [&restored](std::chrono::time_point<std::chrono::steady_clock> clock_now){ BOOST_TEST(!restored); restored = true; });
@@ -619,7 +679,7 @@ namespace raft {
       void make_leader(uint64_t term, bool respond_to_noop=true);
       void make_follower_with_checkpoint(uint64_t term, uint64_t log_entry);
       void become_follower_with_vote_request(uint64_t term);
-      void become_follower_with_vote_request(uint64_t term, uint64_t log_index_end, uint64_t last_log_term);
+      void become_follower_with_vote_request(uint64_t term, uint64_t log_index_end, uint64_t last_log_term, uint64_t candidate_id);
       void send_noop(uint64_t leader_id, uint64_t term, uint64_t log_index_begin, uint64_t previous_log_term, uint64_t leader_commit_index_end);
       void send_open_session(uint64_t leader_id, uint64_t term, uint64_t log_index_begin, uint64_t previous_log_term, uint64_t leader_commit_index_end);
       void send_linearizable_command(uint64_t session_id, uint64_t leader_id, uint64_t term, uint64_t log_index_begin, uint64_t previous_log_term, uint64_t leader_commit_index_end, raft::slice && cmd);
@@ -634,6 +694,10 @@ namespace raft {
                                const boost::dynamic_bitset<> & send_responses_from);
       std::size_t num_known_peers() { return cm->configuration().num_known_peers(); }
       void stage_new_server(uint64_t term, uint64_t commit_index);
+      void send_transitional_configuration(uint64_t leader_id, uint64_t term, uint64_t log_index_begin, uint64_t previous_log_term, uint64_t leader_commit_index_end,
+					   std::size_t from_servers, std::size_t to_servers);
+      void send_stable_configuration(uint64_t leader_id, uint64_t term, uint64_t log_index_begin, uint64_t previous_log_term,
+				     uint64_t leader_commit_index_end, std::size_t num_servers);
       void check_configuration_servers(uint64_t term, uint64_t request_id, uint64_t configuration_id, std::size_t num_servers);
       void check_configuration_retry(uint64_t term, uint64_t request_id);
       void complete_checkpoint(typename raft_type::checkpoint_data_ptr ckpt)
@@ -647,8 +711,13 @@ namespace raft {
         //   BOOST_CHECK(completed);
         //   this->store.completion_queue().pop_front();
         // } else {
-          BOOST_CHECK(completed);
         // }
+
+          BOOST_CHECK(!completed);
+          BOOST_CHECK(this->protocol->log_truncate_prefix_required());
+          this->log_header_write_.truncate_prefix_completion_(this->now);
+          BOOST_CHECK(!this->protocol->log_truncate_prefix_required());
+          BOOST_CHECK(completed);
       }
     };
 
@@ -664,8 +733,8 @@ namespace raft {
       BOOST_CHECK(protocol->log_header_sync_required());
       BOOST_CHECK_EQUAL(term, log_header_write_.current_term_);
       BOOST_CHECK_EQUAL(0U, log_header_write_.voted_for_);
+      log_header_write_.callback_(now);
       log_header_write_.reset();
-      protocol->on_log_header_sync(now);
       BOOST_CHECK(!protocol->log_header_sync_required());
       BOOST_CHECK_EQUAL(num_known_peers()-1, comm.q.size());
       BOOST_CHECK(log_header_write_.empty());
@@ -898,8 +967,8 @@ namespace raft {
       BOOST_CHECK_EQUAL(0U, comm.q.size());
       BOOST_CHECK_EQUAL(term, log_header_write_.current_term_);
       BOOST_CHECK_EQUAL(1U, log_header_write_.voted_for_);
+      log_header_write_.callback_(now);
       log_header_write_.reset();
-      protocol->on_log_header_sync(now);
       BOOST_CHECK(!protocol->log_header_sync_required());
       BOOST_CHECK_EQUAL(term, protocol->current_term());
       BOOST_CHECK_EQUAL(initial_cluster_time, protocol->cluster_time());
@@ -926,15 +995,15 @@ namespace raft {
     template<typename _TestType>
     void RaftTestFixtureBase<_TestType>::become_follower_with_vote_request(uint64_t term)
     {
-      become_follower_with_vote_request(term, 0, 0);
+      become_follower_with_vote_request(term, 0, 0, 1);
     }
 
     template<typename _TestType>
-    void RaftTestFixtureBase<_TestType>::become_follower_with_vote_request(uint64_t term, uint64_t log_index_end, uint64_t last_log_term)
+    void RaftTestFixtureBase<_TestType>::become_follower_with_vote_request(uint64_t term, uint64_t log_index_end, uint64_t last_log_term, uint64_t candidate_id)
     {
       auto expected_vote = term < protocol->current_term() || !protocol->candidate_log_more_complete(log_index_end, last_log_term) ?
-        raft_type::INVALID_PEER_ID() : 1U;
-      auto msg = vote_request_builder().recipient_id(0).term_number(term).candidate_id(1).log_index_end(log_index_end).last_log_term(last_log_term).finish();
+        raft::INVALID_PEER_ID : candidate_id;
+      auto msg = vote_request_builder().recipient_id(0).term_number(term).candidate_id(candidate_id).log_index_end(log_index_end).last_log_term(last_log_term).finish();
       protocol->on_vote_request(std::move(msg), now);
       BOOST_CHECK(protocol->log_header_sync_required());
       BOOST_CHECK_EQUAL(term, protocol->current_term());
@@ -943,8 +1012,8 @@ namespace raft {
       BOOST_CHECK_EQUAL(0U, comm.q.size());
       BOOST_CHECK_EQUAL(term, log_header_write_.current_term_);
       BOOST_CHECK_EQUAL(expected_vote, log_header_write_.voted_for_);
+      log_header_write_.callback_(now);
       log_header_write_.reset();
-      protocol->on_log_header_sync(now);
       BOOST_CHECK(!protocol->log_header_sync_required());
       BOOST_CHECK_EQUAL(term, protocol->current_term());
       BOOST_CHECK_EQUAL(initial_cluster_time, protocol->cluster_time());
@@ -1001,10 +1070,10 @@ namespace raft {
       BOOST_CHECK_EQUAL(0U, comm.q.size());
       BOOST_TEST(((protocol->log_header_sync_required() && term == log_header_write_.current_term_) ||
                   (!protocol->log_header_sync_required() && std::numeric_limits<uint64_t>::max() == log_header_write_.current_term_)));
-      BOOST_TEST(raft_type::INVALID_PEER_ID(), log_header_write_.voted_for_);
+      BOOST_TEST(raft::INVALID_PEER_ID, log_header_write_.voted_for_);
       if (protocol->log_header_sync_required()) {
+        log_header_write_.callback_(now);
         log_header_write_.reset();
-        protocol->on_log_header_sync(now);
       }
       BOOST_CHECK(!protocol->log_header_sync_required());
       BOOST_CHECK_EQUAL(term, protocol->current_term());
@@ -1061,6 +1130,32 @@ namespace raft {
       BOOST_CHECK(cm->configuration().is_staging());
     }
 
+    template<typename _TestType>
+    void RaftTestFixtureBase<_TestType>::send_transitional_configuration(uint64_t leader_id, uint64_t term, uint64_t log_index_begin, uint64_t previous_log_term,
+                                                                         uint64_t leader_commit_index_end, std::size_t from_servers, std::size_t to_servers)
+    {
+      log_entry_builder leb;
+      { 
+        auto cb = leb.term(term).cluster_time(23432343).configuration();
+        add_servers(cb.from(), from_servers);
+        add_servers(cb.to(), to_servers);
+      }    
+      this->send_append_entry(leader_id, term, log_index_begin, previous_log_term, leader_commit_index_end, leb.finish());
+    }
+    
+    template<typename _TestType>
+    void RaftTestFixtureBase<_TestType>::send_stable_configuration(uint64_t leader_id, uint64_t term, uint64_t log_index_begin, uint64_t previous_log_term,
+                                                                   uint64_t leader_commit_index_end, std::size_t num_servers)
+    {
+      log_entry_builder leb;
+      { 
+        auto cb = leb.term(term).cluster_time(23432343).configuration();
+        add_servers(cb.from(), num_servers);
+        add_servers(cb.to(), 0);
+      }    
+      this->send_append_entry(leader_id, term, log_index_begin, previous_log_term, leader_commit_index_end, leb.finish());
+    }
+    
     template<typename _TestType>
     void RaftTestFixtureBase<_TestType>::check_configuration_servers(uint64_t term, uint64_t request_id, uint64_t configuration_id, std::size_t num_servers)
     {

@@ -477,37 +477,35 @@ namespace raft {
         }
       }
     };
-
-    template<typename _Protocol>
-    class log_header_sync_operation : public protocol_operation
+    
+    template<typename _Callback>
+    class nullary_operation : public raft::util::protocol_operation
     {
-    public:
-      typedef protocol_operation protocol_operation_type;
     private:
-      _Protocol * protocol_;
-      std::chrono::time_point<std::chrono::steady_clock> now_;
+      _Callback cb_;
     public:
-      log_header_sync_operation(_Protocol * protocol, std::chrono::time_point<std::chrono::steady_clock> now)
+      nullary_operation(_Callback && cb)
         :
-        protocol_operation_type(&do_complete),
-        protocol_(protocol),
-        now_(now)
+        raft::util::protocol_operation(&do_complete),
+        cb_(std::move(cb))
       {
       }
-      ~log_header_sync_operation()
+      static void do_complete(void * owner, raft::util::protocol_operation * base)
       {
-      }
-      static void do_complete(void * owner, protocol_operation_type * base)
-      {
-        log_header_sync_operation * op(static_cast<log_header_sync_operation *>(base));
-        _Protocol * protocol = op->protocol_;
-        auto now = op->now_;
+        nullary_operation * op(static_cast<nullary_operation *>(base));
+        auto cb = std::move(op->cb_);
         delete op;
         if (nullptr != owner) {
-          protocol->on_log_header_sync(now);
+          cb();
         }
       }
     };
+    
+    template<typename _Callback>
+    static raft::util::protocol_operation * make_nullary_operation(_Callback && cb)
+    {
+      return new nullary_operation<_Callback>(std::move(cb));
+    }   
   }
 }
 #endif

@@ -528,11 +528,15 @@ namespace raft {
       // Coroutine implmenting checkpoint
       void on_checkpoint_event(std::chrono::time_point<std::chrono::steady_clock> clock_now, bool complete)
       {
+        BOOST_LOG_TRIVIAL(info) << "[session_manager::on_checkpoint_event] Checkpoint in state : " << checkpoint_state_string()
+                                << " Entering";
         switch(checkpoint_state_) {
         case checkpoint_state::START:
           BOOST_ASSERT(!checkpoint_);
           // TODO: We need to wait for any state machine applications to complete.
           // Block processing of any state machine commands
+          BOOST_LOG_TRIVIAL(info) << "[session_manager::on_checkpoint_event] Checkpoint in state : " << checkpoint_state_string()
+                                  << " creating checkpoint data";
           checkpoint_ = protocol_.begin_checkpoint(protocol_.applied_index());
           {
             // TODO: Externalize the serialization of session checkpoint state.
@@ -541,6 +545,8 @@ namespace raft {
             // Make it easier to deserialize safely by writing the size
             checkpoint_size_ = sz;
             auto cb = [this](std::chrono::time_point<std::chrono::steady_clock> clock_now) {
+                        BOOST_LOG_TRIVIAL(info) << "[session_manager::on_checkpoint_event] Checkpoint in state : " << checkpoint_state_string()
+                                                << " Calling write session size callback";
                         this->on_checkpoint_event(clock_now, false);
                       };
             checkpoint_state_ = checkpoint_state::WRITE_SESSION_SIZE;
@@ -550,6 +556,8 @@ namespace raft {
         case checkpoint_state::WRITE_SESSION_SIZE:
           {
             auto cb = [this](std::chrono::time_point<std::chrono::steady_clock> clock_now) {
+                        BOOST_LOG_TRIVIAL(info) << "[session_manager::on_checkpoint_event] Checkpoint in state : " << checkpoint_state_string()
+                                                << " Calling write session state callback";
                         this->on_checkpoint_event(clock_now, false);
                       };
             serialize_helper(raft::mutable_slice(&checkpoint_buffer_[0], checkpoint_buffer_.size()), *this);
@@ -560,31 +568,36 @@ namespace raft {
           checkpoint_buffer_.resize(0);
         case checkpoint_state::WRITE_SESSION:
           state_machine_.start_checkpoint();
-          // Synchronous call to state machine to checkpoint.
-          while(true) {
+          // Asynchronous calls to state machine to checkpoint.
+          while(!complete) {
             checkpoint_state_ = checkpoint_state::WRITE_STATE_MACHINE;
-            if(state_machine_.checkpoint(clock_now,
-                                         checkpoint_,
-                                         [this](std::chrono::time_point<std::chrono::steady_clock> clock_now, bool complete) {
-                                           this->on_checkpoint_event(clock_now, complete);
-                                         })
-               ) {
-              break;
-            } else {
-              return;
-              case checkpoint_state::WRITE_STATE_MACHINE:
-                ;
-            }
+            state_machine_.checkpoint(clock_now,
+                                      checkpoint_,
+                                      [this](std::chrono::time_point<std::chrono::steady_clock> clock_now, bool complete) {
+                                        BOOST_LOG_TRIVIAL(trace) << "[session_manager::on_checkpoint_event] Checkpoint in state : " << checkpoint_state_string()
+                                                                << " Calling state machine checkpoint callback complete=" << (complete ? "true" : "false");
+                                        this->on_checkpoint_event(clock_now, complete);
+                                      });
+            return;
+          case checkpoint_state::WRITE_STATE_MACHINE:
+            ;
           }
+          BOOST_LOG_TRIVIAL(info) << "[session_manager::on_checkpoint_event] Checkpoint in state : " << checkpoint_state_string()
+                                  << " completing checkpoint";
           state_machine_.complete_checkpoint(clock_now);
           checkpoint_state_ = checkpoint_state::COMPLETE_CHECKPOINT;
           protocol_.complete_checkpoint(checkpoint_,
                                         clock_now,
                                         [this](std::chrono::time_point<std::chrono::steady_clock> clock_now) {
+                                          BOOST_LOG_TRIVIAL(info) << "[session_manager::on_checkpoint_event] Checkpoint in state : " << checkpoint_state_string()
+                                                                  << " Calling complete_checkpoint callback";
                                           this->on_checkpoint_event(clock_now, true);
                                         });
           return;
         case checkpoint_state::COMPLETE_CHECKPOINT:
+          BOOST_LOG_TRIVIAL(info) << "[session_manager::on_checkpoint_event] Checkpoint in state : " << checkpoint_state_string()
+                                  << " deleting checkpoint data";
+          BOOST_ASSERT(!!checkpoint_);
           checkpoint_.reset();
           // Since we were blocking application of log entries while taking the
           // checkpoint, let the protocol know to try again.

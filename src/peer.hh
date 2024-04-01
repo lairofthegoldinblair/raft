@@ -7,6 +7,7 @@
 #include "boost/logic/tribool.hpp"
 
 #include "slice.hh"
+#include "util/call_on_delete.hh"
 
 namespace raft {
   // Raft only really cares about the fact that a checkpoint maintains the log index, term and configuration

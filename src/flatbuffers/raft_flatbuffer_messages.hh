@@ -214,23 +214,23 @@ namespace raft {
       }
       static uint64_t log_entry_index_end(const std::pair<const_arg_type, raft::util::call_on_delete> * msg)
       {
-	return msg->first->log_entry_index_end();
+        return log_entry_index_end(msg->first);
       }
       static uint64_t last_log_entry_term(const std::pair<const_arg_type, raft::util::call_on_delete> * msg)
       {
-	return msg->first->last_log_entry_term();
+        return last_log_entry_term(msg->first);
       }
       static uint64_t last_log_entry_cluster_time(const std::pair<const_arg_type, raft::util::call_on_delete> * msg)
       {
-	return msg->first->last_log_entry_cluster_time();
+        return last_log_entry_cluster_time(msg->first);
       }
       static uint64_t index(const std::pair<const_arg_type, raft::util::call_on_delete> * msg)
       {
-	return msg->first->configuration()->index();
+        return index(msg->first);
       }
       static const uint8_t & configuration(const std::pair<const_arg_type, raft::util::call_on_delete> * msg)
       {
-	return *msg->first->configuration()->configuration()->Data();
+        return configuration(msg->first);
       }
       static std::pair<const_arg_type, raft::util::call_on_delete> build(uint64_t log_entry_index_end,
         								 uint64_t last_log_entry_term,

@@ -3,20 +3,30 @@
 
 #include <condition_variable>
 #include <deque>
+#include <iterator>
 #include <mutex>
+#include <optional>
+#include <regex>
 #include <set>
 #include <thread>
 
+#include "boost/algorithm/string/predicate.hpp"
 #include "boost/asio.hpp"
+#include "boost/format.hpp"
 #include "boost/lexical_cast.hpp"
 #include "boost/log/trivial.hpp"
 
-#include "asio/asio_block_device.hh"
 #include "asio/asio_checkpoint.hh"
+#include "asio/asio_log.hh"
 #include "asio/asio_messages.hh"
 #include "asio/basic_file_object.hh"
 #include "asio/disk_io_service.hh"
+#include "asio/log_directory.hh"
+#include "asio/log_header_store.hh"
+#include "log/log_extent.hh"
 #include "leveldb_log.hh"
+#include "log.hh"
+#include "log/block_device.hh"
 #include "protocol.hh"
 #include "slice.hh"
 #include "state_machine/session.hh"
@@ -544,6 +554,15 @@ namespace raft {
         // Perform any policy dispatch
         this->dispatch();
       }
+
+      void shutdown()
+      {
+        boost::system::error_code ec;
+        for(auto & sock : sockets_) {
+          sock.second->peer_socket.shutdown(boost::asio::ip::tcp::socket::shutdown_both, ec);
+          sock.second->peer_socket.close(ec);
+        }
+      }
     };
 
     template<typename _Builders, typename _Serialization>
@@ -565,7 +584,17 @@ namespace raft {
         typedef raft::asio::checkpoint_data_store<_Messages, _Serialization, multi_thread_checkpoint_policy> type;
       };
     };
-    
+
+    template<typename _BackingStore>
+    struct in_memory_log_metafunction
+    {
+      template <typename _LogEntry, typename _LogEntryTraits>
+      struct apply
+      {
+        typedef raft::in_memory_log<_LogEntry, _LogEntryTraits, _BackingStore> type;
+      };
+    };
+
     template<typename _Dispatcher>
     class raft_receiver
     {
@@ -874,6 +903,11 @@ namespace raft {
 	this->dispatcher_.set_client(this);
       }
 
+      void shutdown()
+      {
+        this->shutdown_socket();
+      }
+
       void send_buffer(std::pair<std::array<boost::asio::const_buffer, 2>, raft::util::call_on_delete> && buf)
       {
         write_queue_.push_front(std::move(buf));
@@ -950,10 +984,13 @@ namespace raft {
       }
     };
 
-    template<typename _Messages, typename _Builders, typename _Serialization>
+    template<typename _Messages, typename _Builders, typename _Serialization, typename _BackingStore>
     struct raft_protocol_type_builder
     {
-      typedef raft::protocol<asio_tcp_communicator_metafunction<_Builders, _Serialization>, checkpoint_metafunction<_Serialization>, _Messages> type;
+      typedef raft::protocol<asio_tcp_communicator_metafunction<_Builders, _Serialization>,
+                             checkpoint_metafunction<_Serialization>,
+                             in_memory_log_metafunction<_BackingStore>,
+                             _Messages> type;
     };
 
     template<typename _Messages, typename _Builders, typename _Serialization, typename _StateMachine, typename _ClientCommunicator, typename _LogWriter>
@@ -978,7 +1015,7 @@ namespace raft {
       typedef typename messages_type::close_session_request_traits_type::arg_type close_session_request_arg_type;
       typedef typename messages_type::linearizable_command_request_traits_type::arg_type linearizable_command_request_arg_type;
       typedef serialization<messages_type, _Serialization> serialization_type;
-      typedef typename raft_protocol_type_builder<messages_type, _Builders, _Serialization>::type raft_protocol_type;
+      typedef typename raft_protocol_type_builder<messages_type, _Builders, _Serialization, _LogWriter>::type raft_protocol_type;
       typedef typename raft_protocol_type::communicator_type communicator_type;
       typedef _StateMachine state_machine_type;
       typedef _ClientCommunicator client_communicator_type;
@@ -986,40 +1023,70 @@ namespace raft {
       typedef _LogWriter log_writer_type;
       typedef typename raft_protocol_type::communicator_type::endpoint endpoint_type;
       typedef typename raft_protocol_type::checkpoint_data_store_type checkpoint_data_store_type;
+      typedef typename raft_protocol_type::configuration_manager_type configuration_manager_type;
     private:
-      typename raft_protocol_type::log_type l_;
-      typename raft_protocol_type::checkpoint_data_store_type & store_;
-      typename raft_protocol_type::configuration_manager_type config_manager_;
+      typename raft_protocol_type::log_type log_;
+      checkpoint_data_store_type & store_;
+      configuration_manager_type & config_manager_;
       std::shared_ptr<raft_protocol_type> protocol_;
       std::shared_ptr<session_manager_type> session_manager_;
       state_machine_type state_machine_;
       log_writer_type & log_writer_;
       uint64_t last_log_index_written_;
+      bool log_write_in_progress_ {false};
+      bool driving_log_writes_ {false};
 
       // Checkpoint when the log has this many entries
       uint32_t checkpoint_interval_ = 100000;
 
     public:
-      protocol_box(uint64_t server_id,
+      protocol_box(configuration_manager_type & config_manager,
                    std::pair<const log_entry_type *, raft::util::call_on_delete> && config,
                    typename raft_protocol_type::communicator_type & protocol_comm,
                    client_communicator_type & client_comm,
                    log_writer_type & log_writer,
                    checkpoint_data_store_type & store)
         :
+        log_(log_writer),
         store_(store),
-	config_manager_(server_id),
+        config_manager_(config_manager),
         log_writer_(log_writer),
         last_log_index_written_(0)
       {
-	// Set sync callback in the log (TODO: Fix this is dumb way of doing things)
-	l_.set_log_header_writer(&log_writer_);
-
         if (nullptr != config.first) {
-          l_.append(std::move(config));
+          log_.append(std::move(config));
+          config_manager_.add_logged_description(0, log_.entry(0), std::chrono::steady_clock::now());
         }
-	l_.update_header(0, raft_protocol_type::INVALID_PEER_ID());
-        protocol_.reset(new raft_protocol_type(protocol_comm, l_, store_, config_manager_));
+        log_.update_header(0, INVALID_PEER_ID);
+        protocol_.reset(new raft_protocol_type(protocol_comm, log_, store_, config_manager_));
+        // Create the session manager and connect it up to the protocol box
+        session_manager_.reset(new session_manager_type(*protocol_.get(), client_comm, state_machine_));
+        protocol_->set_state_machine([this](log_entry_const_arg_type le, uint64_t idx, size_t leader_id) { this->session_manager_->apply(le, idx, leader_id); });
+        protocol_->set_state_machine_for_checkpoint([this](const typename raft_protocol_type::checkpoint_block_type & b, bool is_final) {
+                                                      this->session_manager_->restore_checkpoint_block(raft::slice(reinterpret_cast<const uint8_t *>(b.data()), b.size()), is_final);
+                                                    });
+        protocol_->set_state_change_listener([this](typename raft_protocol_type::state s, uint64_t t) { this->session_manager_->on_protocol_state_change(s, t); });
+      }
+
+      protocol_box(configuration_manager_type & config_manager,
+                   std::deque<std::pair<const log_entry_type *, raft::util::call_on_delete>> && entries,
+                   const log_header & header,
+                   typename raft_protocol_type::communicator_type & protocol_comm,
+                   client_communicator_type & client_comm,
+                   log_writer_type & log_writer,
+                   checkpoint_data_store_type & store)
+        :
+        log_(log_writer,
+             std::move(entries),
+             header.start_index,
+             header.current_term,
+             header.voted_for),
+        store_(store),
+        config_manager_(config_manager),
+        log_writer_(log_writer),
+        last_log_index_written_(log_.index_end())
+      {
+        protocol_.reset(new raft_protocol_type(protocol_comm, log_, store_, config_manager_));
         // Create the session manager and connect it up to the protocol box
         session_manager_.reset(new session_manager_type(*protocol_.get(), client_comm, state_machine_));
         protocol_->set_state_machine([this](log_entry_const_arg_type le, uint64_t idx, size_t leader_id) { this->session_manager_->apply(le, idx, leader_id); });
@@ -1084,16 +1151,6 @@ namespace raft {
         protocol_->on_log_sync(index, now);
       }
       
-      void on_log_header_sync()
-      {
-        on_log_header_sync(std::chrono::steady_clock::now());
-      }
-    
-      void on_log_header_sync(std::chrono::time_point<std::chrono::steady_clock> now)
-      {
-        protocol_->on_log_header_sync(now);
-      }
-    
       template<typename _ClientEndpoint>
       void on_open_session(const _ClientEndpoint & ep,
                            open_session_request_arg_type && req,
@@ -1121,33 +1178,50 @@ namespace raft {
         if (!!protocol_) {
           protocol_->on_timer();
 
-          boost::array<uint8_t, 128*1024> tmp_buf;
-          if (!l_.empty()) {
-            // TODO: a checkpoint could cause a problem here because we could truncate a log entry that
-            // didn't get persisted?  Is this logic sufficient?
-            if (last_log_index_written_ < l_.index_begin()) {
-              last_log_index_written_ = l_.index_begin();
-            }
-            if (last_log_index_written_ < l_.index_end()) {
-              BOOST_LOG_TRIVIAL(info) << "[raft::asio::protocol_box::handle_timer] Server(" << config_manager_.configuration().my_cluster_id()
-                                      << ") writing log records [" << last_log_index_written_ << ", " << l_.index_end() << ")";
-            }
-            for(;last_log_index_written_ < l_.index_end(); ++last_log_index_written_) {
-              log_writer_.append_record(serialization_type::serialize(boost::asio::buffer(tmp_buf), l_.entry(last_log_index_written_)), last_log_index_written_);
-            }
-          }
+          write_log_records();
 
           // Time to take a periodic checkpoint?
-          if (l_.index_begin() + checkpoint_interval_ <= l_.index_end()) {
+          if (log_.index_begin() + checkpoint_interval_ <= log_.index_end()) {
             BOOST_LOG_TRIVIAL(info) << "[raft::asio::protocol_box::handle_timer] Server(" << config_manager_.configuration().my_cluster_id()
                                     << ") initiating checkpoint";
             session_manager_->on_checkpoint_request(std::chrono::steady_clock::now());
-            BOOST_LOG_TRIVIAL(info) << "[raft::asio::protocol_box::handle_timer] Server(" << config_manager_.configuration().my_cluster_id()
-                                    << ") completed checkpoint";
           }
         }
       }
 
+    private:
+      void write_log_records()
+      {
+        // Storage admission is serialized here. Protocol-level admission remains
+        // separate from this timer-driven persistence of the in-memory log.
+        if (driving_log_writes_ || log_write_in_progress_) {
+          return;
+        }
+        driving_log_writes_ = true;
+        if (last_log_index_written_ < log_.index_begin()) {
+          last_log_index_written_ = log_.index_begin();
+        }
+        while (!log_write_in_progress_ && last_log_index_written_ < log_.index_end()) {
+          const auto index = last_log_index_written_;
+          boost::array<uint8_t, 128*1024> tmp_buf;
+          auto serialized = serialization_type::serialize(boost::asio::buffer(tmp_buf), log_.entry(index));
+          log_write_in_progress_ = true;
+          log_writer_.append_record(std::move(serialized), index,
+            [this, index](boost::system::error_code ec) {
+              log_write_in_progress_ = false;
+              if (ec) {
+                driving_log_writes_ = false;
+                BOOST_LOG_TRIVIAL(error) << "[protocol_box] Failed to append log record: " << ec;
+                throw boost::system::system_error(ec, "append log record");
+              }
+              last_log_index_written_ = index + 1;
+              write_log_records();
+            });
+        }
+        driving_log_writes_ = false;
+      }
+
+    public:
       void checkpoint_interval(uint32_t val)
       {
         checkpoint_interval_ = val;
@@ -1160,6 +1234,68 @@ namespace raft {
       }
     };
 
+    class multi_thread_policy
+    {
+    public:
+      typedef raft::util::protocol_operation protocol_operation_type;
+      typedef typename raft::util::protocol_operation::queue_type protocol_operation_queue_type;
+      protocol_operation_queue_type op_queue_;
+      std::mutex op_queue_mutex_;
+      std::condition_variable condvar_;
+      uint64_t my_cluster_id_;
+
+      multi_thread_policy(uint64_t server_id)
+        :
+        my_cluster_id_(server_id)
+      {
+      }
+
+      ~multi_thread_policy()
+      {
+        // No need to lock as protocol thread is shutdown
+        while(!op_queue_.empty()) {
+          auto & front = op_queue_.front();
+          op_queue_.pop_front();
+          front.destroy();          
+        }
+      }
+        
+      void enqueue(protocol_operation_type * op)
+      {
+        std::size_t sz = 0;
+        {
+          std::unique_lock<std::mutex> lk(op_queue_mutex_);
+          op_queue_.push_back(*op);
+          sz = op_queue_.size();
+        }
+        BOOST_LOG_TRIVIAL(trace) << "[raft::asio::protocol_box_thread::enqueue] Server(" << my_cluster_id_
+                                 << ") op_queue_.size()=" << sz;
+      }
+
+      protocol_operation_queue_type dequeue()
+      {
+        protocol_operation_queue_type tmp;
+        {
+          std::unique_lock<std::mutex> lk(this->op_queue_mutex_);
+          if (!this->op_queue_.empty()) {
+            this->op_queue_.swap(tmp);
+          } else {
+            // BOOST_LOG_TRIVIAL(trace) << "[raft::asio::protocol_box_thread::thread_proc] Server(" << my_cluster_id_
+            //                          << ") beginning condition variable wait";
+            this->condvar_.wait_for(lk, std::chrono::milliseconds(1));
+            // BOOST_LOG_TRIVIAL(trace) << "[raft::asio::protocol_box_thread::thread_proc] Server(" << my_cluster_id_
+            //                          << ") ending condition variable wait";
+          }
+        }
+        return tmp;
+      }
+
+      void notify_all()
+      {
+        condvar_.notify_all();
+      }
+    };
+      
     template<typename _Messages, typename _Builders, typename _Serialization, typename _StateMachine, typename _ClientCommunicator, typename _LogWriter>
     class protocol_box_thread
     {
@@ -1189,7 +1325,8 @@ namespace raft {
       typedef typename protocol_box_type::session_manager_type session_manager_type;
       typedef typename protocol_box_type::log_writer_type log_writer_type;
       typedef typename protocol_box_type::endpoint_type endpoint_type;
-      typedef typename raft_protocol_type::checkpoint_data_store_type checkpoint_data_store_type;
+      typedef typename protocol_box_type::checkpoint_data_store_type checkpoint_data_store_type;
+      typedef typename protocol_box_type::configuration_manager_type configuration_manager_type;
       
       // Protocol operations
       typedef raft::util::protocol_operation protocol_operation_type;
@@ -1202,33 +1339,20 @@ namespace raft {
       typedef raft::util::append_checkpoint_chunk_response_operation<messages_type, protocol_box_type> append_checkpoint_chunk_response_operation_type;
 
       typedef raft::util::log_sync_operation<protocol_box_type> log_sync_operation_type;
-      typedef raft::util::log_header_sync_operation<protocol_box_type> log_header_sync_operation_type;
+
     private:
-      protocol_operation_queue_type op_queue_;
-      std::mutex op_queue_mutex_;
-      std::condition_variable condvar_;
-      // Checkpoint store
-      multi_thread_checkpoint_policy::service_type checkpoint_service_;
-      checkpoint_data_store_type store_;
+      multi_thread_policy & policy_;
       protocol_box_type protocol_box_;
       std::atomic<bool> shutdown_;
       std::unique_ptr<std::thread> protocol_thread_;
       std::chrono::time_point<std::chrono::steady_clock> timer_;
       uint64_t my_cluster_id_;
 
-
       void enqueue(protocol_operation_type * op)
       {
-        std::size_t sz = 0;
-        {
-          std::unique_lock<std::mutex> lk(op_queue_mutex_);
-          op_queue_.push_back(*op);
-          sz = op_queue_.size();
-        }
-        BOOST_LOG_TRIVIAL(trace) << "[raft::asio::protocol_box_thread::enqueue] Server(" << my_cluster_id_
-                                 << ") op_queue_.size()=" << sz;
+        policy_.enqueue(op);
       }
-
+      
       template<typename _Callback>
       void thread_proc(_Callback && cb)
       {
@@ -1236,19 +1360,7 @@ namespace raft {
                                 << ") protocol thread proc starting";
         this->protocol_box_.start(std::move(cb));
         while(!this->shutdown_.load()) {
-          protocol_operation_queue_type tmp;
-          {
-            std::unique_lock<std::mutex> lk(this->op_queue_mutex_);
-            if (!this->op_queue_.empty()) {
-              this->op_queue_.swap(tmp);
-            } else {
-              // BOOST_LOG_TRIVIAL(trace) << "[raft::asio::protocol_box_thread::thread_proc] Server(" << my_cluster_id_
-              //                          << ") beginning condition variable wait";
-              this->condvar_.wait_for(lk, std::chrono::milliseconds(1));
-              // BOOST_LOG_TRIVIAL(trace) << "[raft::asio::protocol_box_thread::thread_proc] Server(" << my_cluster_id_
-              //                          << ") ending condition variable wait";
-            }
-          }
+          protocol_operation_queue_type tmp = policy_.dequeue();
           auto now = std::chrono::steady_clock::now();
           if (now > this->timer_) {
             this->protocol_box_.handle_timer();
@@ -1272,32 +1384,42 @@ namespace raft {
       }
 
     public:
-      protocol_box_thread(boost::asio::io_context & ioc,
-                          uint64_t server_id,
+      protocol_box_thread(multi_thread_policy & policy,
+                          configuration_manager_type & config_manager,
                           std::pair<const log_entry_type *, raft::util::call_on_delete> && config,
                           communicator_type & protocol_comm,
                           client_communicator_type & client_comm,
                           log_writer_type & log_writer,
-                          const std::string & checkpoint_dir)
+                          checkpoint_data_store_type & store)
         :
-        checkpoint_service_(ioc, op_queue_mutex_, op_queue_),
-        store_(checkpoint_service_, checkpoint_dir),
-        protocol_box_(server_id, std::move(config), protocol_comm, client_comm, log_writer, store_),
+        policy_(policy),
+        protocol_box_(config_manager, std::move(config), protocol_comm, client_comm, log_writer, store),
         shutdown_(false),
-        timer_(std::chrono::steady_clock::now() + std::chrono::milliseconds(server_id*100)),
-        my_cluster_id_(server_id)
+        timer_(std::chrono::steady_clock::now() + std::chrono::milliseconds(config_manager.configuration().my_cluster_id()*100)),
+        my_cluster_id_(config_manager.configuration().my_cluster_id())
+      {
+      }
+
+      protocol_box_thread(multi_thread_policy & policy,
+                          configuration_manager_type & config_manager,
+                          std::deque<std::pair<const log_entry_type *, raft::util::call_on_delete>> && entries,
+                          const log_header & header,
+                          communicator_type & protocol_comm,
+                          client_communicator_type & client_comm,
+                          log_writer_type & log_writer,
+                          checkpoint_data_store_type & store)
+        :
+        policy_(policy),
+        protocol_box_(config_manager, std::move(entries), header, protocol_comm, client_comm, log_writer, store),
+        shutdown_(false),
+        timer_(std::chrono::steady_clock::now() + std::chrono::milliseconds(config_manager.configuration().my_cluster_id()*100)),
+        my_cluster_id_(config_manager.configuration().my_cluster_id())
       {
       }
 
       ~protocol_box_thread()
       {
         shutdown();
-        // No need to lock as protocol thread is shutdown
-        while(!op_queue_.empty()) {
-          auto & front = op_queue_.front();
-          op_queue_.pop_front();
-          front.destroy();          
-        }
       }
 
       template<typename _Callback>
@@ -1308,9 +1430,9 @@ namespace raft {
       
       void shutdown()
       {
+        shutdown_.store(true);
         if (!!protocol_thread_) {
-          shutdown_.store(true);
-          condvar_.notify_all();
+          policy_.notify_all();
           protocol_thread_->join();
           protocol_thread_.reset();
         }
@@ -1362,11 +1484,6 @@ namespace raft {
         enqueue(new log_sync_operation_type(&protocol_box_, index, std::chrono::steady_clock::now()));
       }
       
-      void on_log_header_sync()
-      {
-        enqueue(new log_header_sync_operation_type(&protocol_box_, std::chrono::steady_clock::now()));
-      }
-
       template<typename _ClientEndpoint>
       void on_open_session(const _ClientEndpoint & ep,
                            open_session_request_arg_type && req,
@@ -1464,219 +1581,733 @@ namespace raft {
       }
     };
 
-    template<typename T>
-    class log_files_single_thread_policy
+    // Log file initializer takes in a configuration of log files, performs an initial scan of
+    // log files and creates a log files instance
+    class log_files_initializer
     {
-    private:
-      T & base()
-      {
-        return *static_cast<T *>(this);
-      }
-
-    protected:
-      log_files_single_thread_policy()
-      {
-      }
-
-      ~log_files_single_thread_policy()
-      {
-      }
-
     public:
-      void async_write_log_header(uint64_t current_term, uint64_t voted_for)
-      {
-        base().process_header(current_term, voted_for);
-      }
+      friend class log_files;
+      typedef raft::log::log_extent<basic_file_object<disk_io_service>, log_directory> extent_type;
+      typedef log_header_store header_store_type;
+      enum class state { START, READ_BLOCK, COMPLETE };
 
-      void append_record(std::pair<boost::asio::const_buffer, raft::util::call_on_delete> && buf, uint64_t log_index)
+      typedef raft::log::log_extent_metadata<log_directory> extent_metadata;
+      
+    private:
+      struct extent_load_state
       {
-        base().process_record(std::move(buf), log_index);
+        extent_load_state(extent_type && _extent, size_t _extent_size, size_t _extent_first_block)
+          :
+          extent(std::move(_extent)),
+          extent_size(_extent_size),
+          extent_first_block(_extent_first_block)
+        {
+        }
+        
+        extent_type extent;
+        size_t extent_size;
+        size_t extent_first_block;
+        std::optional<uint64_t> observed_end;
+        std::optional<uint64_t> completed_end;
+      };
+      boost::asio::io_service & io_service_;
+      boost::filesystem::path log_directory_;
+      std::unique_ptr<log_directory> directory_;
+      std::size_t next_log_file_;
+      uint64_t my_cluster_id_;
+      // Log Disk Infrastructure
+      std::unique_ptr<header_store_type> header_store_;
+      log_header header_;
+      std::map<int, std::unique_ptr<extent_metadata>> fd_to_extent_metadata_;
+      std::vector<std::unique_ptr<extent_load_state>> files_;
+      std::vector<std::unique_ptr<extent_load_state>>::iterator files_it_;
+      // The number of the block in which record number header_.start_index_+i begins is 
+      // placed in record_to_first_block_[i]
+      boost::circular_buffer<std::size_t> record_to_first_block_;
+      // Slices are non-owning; retain ownership even if parsing throws while
+      // blocks are still inside the reader.
+      std::map<uint8_t *, std::unique_ptr<uint8_t[]>> read_buffers_;
+      raft::leveldb::record_reader log_reader_;
+      // Buffer containing most recently read block
+      uint8_t * current_buffer_;
+      // Buffer last seen exiting the record reader
+      uint8_t * last_exit_buffer_;
+      state state_;
+      std::size_t offset_;
+      std::size_t block_number_;
+      std::size_t starting_record_first_non_syncing_file_;
+      // First block of the record being constructed
+      std::size_t record_first_block_number_;
+      // First file of the record being constructed
+      std::vector<std::unique_ptr<extent_load_state>>::iterator record_first_file_it_;
+      uint64_t record_number_;
+
+      uint64_t first_record_number(int fd) const
+      {
+        return fd_to_extent_metadata_.at(fd)->log_index_start();
       }
       
-      void thread_policy_dispatch()
+      uint64_t first_record_number(extent_type & f) const
       {
+        return first_record_number(f.native_handle());
       }
-    };
-
-    template<typename T>
-    class log_files_multi_thread_policy
-    {
-    private:
-      std::deque<std::pair<uint64_t, uint64_t>> header_thread_queue_;
-      std::deque<std::pair<std::pair<boost::asio::const_buffer, raft::util::call_on_delete>, uint64_t>> record_thread_queue_;
-      std::mutex mutex_;
-
-      T & base()
+      
+      int open_log_file(const boost::filesystem::path & log_file, uint64_t log_file_id, uint64_t log_index_start, uint64_t log_index_end)
       {
-        return *static_cast<T *>(this);
-      }
-
-      log_files_multi_thread_policy()
-      {
-      }
-
-      ~log_files_multi_thread_policy()
-      {
-      }
-
-      friend T;
-
-    public:
-      void async_write_log_header(uint64_t current_term, uint64_t voted_for)
-      {
-        std::lock_guard<std::mutex> lk(mutex_);
-        header_thread_queue_.push_front(std::make_pair(current_term, voted_for));
-      }
-      void append_record(std::pair<boost::asio::const_buffer, raft::util::call_on_delete> && buf, uint64_t log_index)
-      {
-        std::lock_guard<std::mutex> lk(mutex_);
-        record_thread_queue_.push_front(std::make_pair(std::move(buf), log_index));
-      }
-      void thread_policy_dispatch()
-      {
-        std::deque<std::pair<uint64_t, uint64_t>> header_tmp;
-        std::deque<std::pair<std::pair<boost::asio::const_buffer, raft::util::call_on_delete>, uint64_t>> record_tmp;
-        {
-          std::lock_guard<std::mutex> lk(mutex_);
-          std::swap(header_tmp, header_thread_queue_);
-          std::swap(record_tmp, record_thread_queue_);
+        // DO NOT open with O_APPEND as we only use positioned writes to log files
+        int fd = ::open(log_file.c_str(), O_RDWR);
+        if (-1 == fd) {
+          BOOST_LOG_TRIVIAL(error) << "[log_files_initializer::start_initializing_scan] Server(" << my_cluster_id_
+                                   << ") Failed to open log header file " << log_file << ": " << ::strerror(errno);
+          throw boost::system::system_error({errno, boost::system::generic_category()}, "open log extent");
         }
-        while(!header_tmp.empty()) {
-          base().process_header(header_tmp.back().first, header_tmp.back().second);
-          header_tmp.pop_back();
-        }
-        while(!record_tmp.empty()) {
-          base().process_record(std::move(record_tmp.back().first), record_tmp.back().second);
-          record_tmp.pop_back();
+        fd_to_extent_metadata_[fd] = std::make_unique<extent_metadata>(*directory_, fd, log_file, log_file_id, log_index_start, log_index_end);
+        return fd;
+      }
+
+      void start_initializing_scan()
+      {
+        // Search for existing log files
+        boost::system::error_code ec;
+        boost::filesystem::directory_iterator it (log_directory_, ec);
+        if(ec) {
+          BOOST_LOG_TRIVIAL(error) << "[log_files_initializer::start_initializing_scan] Server(" << my_cluster_id_
+                                   << ") Failed to open log file directory " << log_directory_ << ": " << ec;
+          throw boost::system::system_error(ec, "scan log directory");
+        } else {
+          std::regex e("^.*log_([0-9]+)_([0-9]+)_([0-9]+)\\.bin$");
+          std::map<uint64_t, std::tuple<boost::filesystem::path, uint64_t, uint64_t>> paths;
+          for( ; it != boost::filesystem::directory_iterator(); ++it) {
+            std::cmatch m;
+            if (std::regex_match(it->path().c_str(), m, e) && m.size()>3) {
+              auto file_id = boost::lexical_cast<uint64_t>(std::string(m[1].first, m[1].second));
+              if (file_id >= next_log_file_) {
+                next_log_file_ = file_id+1;
+              }
+              auto starting_log_index = boost::lexical_cast<uint64_t>(std::string(m[2].first, m[2].second));
+              auto ending_log_index = boost::lexical_cast<uint64_t>(std::string(m[3].first, m[3].second));
+              if (ending_log_index < starting_log_index ||
+                  !paths.emplace(file_id, std::make_tuple(*it, starting_log_index, ending_log_index)).second) {
+                throw std::runtime_error("Invalid or duplicate log extent metadata: " + it->path().string());
+              }
+            }
+          }
+          // Rollover durably seals each predecessor before creating a successor.
+          // Reject older multi-unsealed histories rather than repairing them.
+          for (auto path = paths.begin(); path != paths.end(); ++path) {
+            if (std::get<2>(path->second) == extent_metadata::unsealed_marker() &&
+                std::next(path) != paths.end()) {
+              throw std::runtime_error("Unsealed non-tail log extent: " + std::get<0>(path->second).string());
+            }
+          }
+          // Check for any files that are no longer needed due to checkpointing and delete them
+          for(auto it = paths.begin(); it != paths.end(); ) {
+            if (std::get<2>(it->second) >= header_.start_index) {
+              break;
+            }
+            BOOST_LOG_TRIVIAL(info) << "[log_files_initializer::start_initializing_scan] Server(" << my_cluster_id_
+                                    << ") Log header starts at index " << header_.start_index
+                                    << " removing old log file " << std::get<0>(it->second) << " that covers log records with indexes in ["
+                                    << std::get<1>(it->second) << ", " << std::get<2>(it->second) << "]";
+            boost::filesystem::remove(std::get<0>(it->second));
+            boost::system::error_code ec;
+            directory_->sync_directory(ec);
+            if (ec) {
+              throw boost::system::system_error(ec, "delete checkpointed log extent");
+            }
+            it = paths.erase(it);
+          }
+          if (!paths.empty() && std::get<1>(paths.begin()->second) > header_.start_index) {
+            throw std::runtime_error("First log extent starts after the log header");
+          }
+          for(auto & p : paths) {
+            boost::system::error_code ec;
+            std::size_t file_size = boost::filesystem::file_size(std::get<0>(p.second), ec);
+            if (ec) {
+              throw std::runtime_error("[log_files_initializer::start_initializing_scan] Failed to get file size of log file");
+            }
+            int fd = open_log_file(std::get<0>(p.second), p.first, std::get<1>(p.second), std::get<2>(p.second));
+            files_.push_back(std::make_unique<extent_load_state>(extent_type(*fd_to_extent_metadata_.at(fd), io_service_, fd), file_size, 0));
+            BOOST_LOG_TRIVIAL(debug) << "[log_files_initializer::start_initializing_scan] Server(" << my_cluster_id_ << ") Opening log file " << std::get<0>(p.second)
+                                     << " of size " << file_size << " that covers log records with indexes in ["
+                                     << std::get<1>(p.second) << ", " << std::get<2>(p.second) << "]";
+          }
         }
       }
-    };
 
-    template<typename _Protocol>
-    class log_files : public log_files_multi_thread_policy<log_files<_Protocol>>
-    {
+      bool reading_first_record() const
+      {
+        return record_number_ == std::numeric_limits<uint64_t>::max();
+      }
+       
+      bool reading_first_block_of_first_record() const
+      {
+        return record_first_block_number_ == std::numeric_limits<uint64_t>::max();
+      }
+       
+      static std::size_t BLOCK_SIZE()
+      {
+        // TODO: Get from block device
+        return 32768;
+      }
     public:
-      typedef _Protocol protocol_type;
-    private:
-      protocol_type * protocol_;
-      // Log Disk Infrastructure
-      int log_header_fd_;
-      std::unique_ptr<basic_file_object<disk_io_service> > log_header_file_;
-      log_header header_;
-      int log_fd_;
-      std::unique_ptr<raft::asio::writable_file> log_file_;
-      std::unique_ptr<raft::leveldb::log_writer<raft::asio::writable_file>> log_writer_;
-      // One past last log index written to the writer
-      uint64_t last_log_index_written_;
-      // One past last log index synced to disk
-      uint64_t last_log_index_synced_;
-      uint64_t my_cluster_id_;
-      bool log_sync_in_progress_;
-    public:
-      log_files(boost::asio::io_service & ios,
-                uint64_t server_id,
-                const std::string & log_directory)
+
+      log_files_initializer(boost::asio::io_service & ios,
+                            uint64_t server_id,
+                            const boost::filesystem::path & log_directory)
         :
-        protocol_(nullptr),
-	last_log_index_written_(0),
-	last_log_index_synced_(0),
+        io_service_(ios),
+        log_directory_(log_directory),
+        directory_(std::make_unique<raft::asio::log_directory>(ios, log_directory)),
+        next_log_file_(0),
         my_cluster_id_(server_id),
-        log_sync_in_progress_(false)
+        log_reader_(true),
+        current_buffer_(nullptr),
+        last_exit_buffer_(nullptr),
+        state_(state::START),
+        offset_(0),
+        block_number_(0),
+        starting_record_first_non_syncing_file_(0),
+        record_first_block_number_(std::numeric_limits<uint64_t>::max()),
+        record_number_(std::numeric_limits<uint64_t>::max())
       {
-	// Open the log file
-	std::string log_header_file(log_directory);
-	log_header_file += std::string("/log_header.bin");
-	log_header_fd_ = ::open(log_header_file.c_str(), O_CREAT | O_WRONLY, S_IRUSR | S_IWUSR);
-	if (-1 == log_header_fd_) {
-	  BOOST_LOG_TRIVIAL(error) << "Server(" << my_cluster_id_ << ") Failed to open log header file " << log_header_file << ": " << ::strerror(errno);
-	}
-	log_header_file_.reset(new basic_file_object<disk_io_service>(ios, log_header_fd_));
-	std::string log_file(log_directory);
-	log_file += std::string("/log.bin");
-	log_fd_ = ::open(log_file.c_str(), O_CREAT | O_WRONLY | O_APPEND, S_IRUSR | S_IWUSR);
-	if (-1 == log_fd_) {
-	  BOOST_LOG_TRIVIAL(error) << "Server(" << my_cluster_id_ << ") Failed to open log header file " << log_file << ": " << ::strerror(errno);
-	}
-	
-	log_file_.reset(new raft::asio::writable_file(ios, log_fd_));
-	log_writer_.reset(new raft::leveldb::log_writer<raft::asio::writable_file>(*log_file_.get()));
+        header_.current_term = header_.start_index = 0;
+        header_.voted_for = INVALID_PEER_ID;
+      }
+
+      bool early_termination(const raft::leveldb::record_reader::record_type & rec)
+      {
+        return rec.size() > 0 && std::get<2>(rec.back()) == raft::leveldb::result_code::eEOF;
+      }
+
+      void free_blocks(const raft::leveldb::record_reader::record_type & rec)
+      {
+        // Free any blocks no longer referenced by the reader
+        for(auto & frag : rec) {
+          auto fragment_block = const_cast<uint8_t *>(raft::slice::buffer_cast<const uint8_t *>(frag.block()));
+          if (last_exit_buffer_ != fragment_block) {
+            if (nullptr == current_buffer_) {
+              current_buffer_ = last_exit_buffer_;
+            } else {
+              read_buffers_.erase(last_exit_buffer_);
+            }
+          }
+          last_exit_buffer_ = fragment_block;
+        }
+      }
+
+      void observe_record(extent_load_state & file, uint64_t index, bool complete)
+      {
+        file.observed_end = index;
+        if (complete) {
+          file.completed_end = index;
+          auto & metadata = *fd_to_extent_metadata_.at(file.extent.native_handle());
+          if (!metadata.is_sealed()) {
+            metadata.log_index_end(index);
+          }
+        }
+      }
+
+      void validate_sealed_extents() const
+      {
+        for (const auto & file : files_) {
+          const auto & metadata = *fd_to_extent_metadata_.at(file->extent.native_handle());
+          if (metadata.is_sealed() &&
+              (!file->observed_end || *file->observed_end != metadata.log_index_end())) {
+            throw std::runtime_error("Sealed log extent endpoint does not match contents: " + metadata.path().string());
+          }
+        }
+      }
+
+      void observe_incomplete_record(std::vector<std::unique_ptr<extent_load_state>>::iterator end)
+      {
+        // A sealed predecessor can end in a valid FIRST or MIDDLE fragment;
+        // its filename includes that record even when the tail needs repair.
+        const auto index = reading_first_record()
+          ? starting_record_first_non_syncing_file_ + (log_reader_.partial_record_seen() ? 1 : 0)
+          : record_number_ + 1;
+        for (auto file = record_first_file_it_; file != end; ++file) {
+          observe_record(**file, index, false);
+        }
+      }
+      
+      void truncate_incomplete_record(const raft::leveldb::record_reader::record_type & rec)
+      {
+        // This is the case of unclean shutdown with an incomplete
+        // record at the end of a log file.   We truncate at the end
+        // of the last record read.  Note this may require deleting entire
+        // extents!
+        BOOST_ASSERT(!rec.empty());
+        auto block_truncate = std::distance(raft::slice::buffer_cast<const uint8_t *>(rec[0].block()),
+                                            raft::slice::buffer_cast<const uint8_t *>(rec[0].fragment()));
+        const auto truncate_to = BLOCK_SIZE()*(record_first_block_number_ - (*record_first_file_it_)->extent_first_block)
+          + block_truncate;
+        const auto boundary = std::distance(files_.begin(), record_first_file_it_);
+        const auto new_size = boundary + (truncate_to != 0);
+        // Delete from the tail, durably, before shortening the retained boundary.
+        // Restarting a crashed repair must never join a shortened prefix to an old
+        // later extent and accidentally reinterpret its records.
+        while (files_.size() > static_cast<std::size_t>(new_size)) {
+          auto fd = files_.back()->extent.native_handle();
+          auto & extent = *(fd_to_extent_metadata_.find(fd)->second);
+          boost::filesystem::remove(extent.path());
+          boost::system::error_code ec;
+          directory_->sync_directory(ec);
+          if (ec) {
+            throw boost::system::system_error(ec, "delete incomplete log extent");
+          }
+          files_.pop_back();
+          fd_to_extent_metadata_.erase(fd);
+        }
+        if (truncate_to != 0) {
+          auto & file = *files_.back();
+          auto & extent = *fd_to_extent_metadata_.at(file.extent.native_handle());
+          auto ec = extent.make_mutable();
+          if (ec) {
+            throw boost::system::system_error(ec, "unseal incomplete log extent");
+          }
+          extent.log_index_end(file.completed_end ? *file.completed_end : extent.log_index_start());
+          boost::filesystem::resize_file(extent.path(), truncate_to);
+          file_ops::sync(extent.fd(), ec);
+          if (ec) {
+            throw boost::system::system_error(extent.fail(ec), "sync repaired log extent");
+          }
+          file.extent_size = truncate_to;
+        }
+
+        free_blocks(rec);
+      }
+
+    public:
+      template<typename _Callback>
+      void start(_Callback && cb)
+      {
+        state_ = state::START;
+        // Fresh-server callers configure the protocol immediately after construction.
+        // Preserve inline initialization only for a genuinely empty directory.
+        if (boost::filesystem::is_empty(log_directory_)) {
+          next(boost::system::error_code(), 0, std::move(cb));
+          return;
+        }
+        boost::asio::post(io_service_, [this, cb = std::move(cb)]() mutable {
+          next(boost::system::error_code(), 0, std::move(cb));
+        });
+      }
+
+      template<typename _Callback>
+      void next(boost::system::error_code ec, std::size_t bytes_transferred, _Callback && cb)
+      {
+        // Parsing raises leveldb::corruption_error rather than skipping damage.
+        // Let it escape to the I/O runner: do not report recovery completion or
+        // publish sealed metadata for a history that failed validation.
+        switch(state_) {
+        case state::START:
+          header_store_ = open_log_header_store(io_service_, log_directory_, *directory_);
+          header_ = header_store_->value();
+          BOOST_LOG_TRIVIAL(info) << "[log_files_initializer::next] Server(" << my_cluster_id_
+                                  << ") Read log header with { \"current_term\": " << header_.current_term
+                                  << ", \"voted_for\": " << header_.voted_for
+                                  << ", \"start_index\": " << header_.start_index
+                                  << " }";
+          start_initializing_scan();
+          for(files_it_ = files_.begin(); files_it_ != files_.end(); ++files_it_) {
+            // Validate continuity even for sealed extents: sealing does not
+            // replace corruption checks. Empty final extents are normal.
+            if (((*files_it_)->extent_size == 0 && std::next(files_it_) != files_.end()) ||
+                (!reading_first_record() &&
+                 first_record_number((*files_it_)->extent) != record_number_ + 1)) {
+              throw std::runtime_error("Discontinuous log extent record ranges");
+            }
+            offset_ = 0;
+            (*files_it_)->extent_first_block = block_number_;
+            while(offset_ < (*files_it_)->extent_size) {
+              if (nullptr == current_buffer_) {
+                auto buffer = std::make_unique<uint8_t[]>(BLOCK_SIZE());
+                auto data = buffer.get();
+                read_buffers_.emplace(data, std::move(buffer));
+                current_buffer_ = data;
+              }
+              (*files_it_)->extent.async_read_at(boost::asio::mutable_buffer(current_buffer_, BLOCK_SIZE()),
+                                               offset_,
+                                               [this, cb = std::move(cb)](boost::system::error_code ec, std::size_t bytes_transferred) {
+                                                 this->next(ec, bytes_transferred, std::move(cb));
+                                               });
+              state_ = state::READ_BLOCK;
+              return;
+            case state::READ_BLOCK:
+              if (ec) {
+                throw std::runtime_error("Failed to read block of log file");
+              }
+              if (bytes_transferred != (std::min)(BLOCK_SIZE(), (*files_it_)->extent_size - offset_)) {
+                throw std::runtime_error("Short read of block of log file");
+              }
+              {
+                const bool was_syncing = log_reader_.syncing();
+                log_reader_.write_block(raft::slice(current_buffer_, bytes_transferred));
+                log_reader_.run_all_enabled();
+                if (was_syncing && log_reader_.partial_record_seen()) {
+                  observe_record(**files_it_, first_record_number(files_.front()->extent), false);
+                }
+              }
+              // The initial skipped continuation is safe only when its record
+              // precedes the persisted checkpoint boundary.
+              if (log_reader_.partial_record_seen() &&
+                  first_record_number(files_.front()->extent) >= header_.start_index) {
+                throw std::runtime_error("Missing initial log record fragments");
+              }
+              if (!log_reader_.syncing()) {
+                // Current buffer is in the reader now so we can't use it until it exits cleanly
+                // If we are syncing at the end of the block then it's been read entirely
+                current_buffer_ = nullptr;
+                if (reading_first_block_of_first_record()) {
+                  // Super subtle.   The first block number of the first record
+                  // will be the one in which we stop syncing.  Any blocks which
+                  // leaves us in the syncing state contain only fragments for the
+                  // initial partial record.
+                  record_first_block_number_ = block_number_;
+                  record_first_file_it_ = files_it_;
+                  starting_record_first_non_syncing_file_ = first_record_number((*files_it_)->extent);
+                }
+              }
+              while(log_reader_.can_read_record()) {
+                BOOST_ASSERT(!log_reader_.syncing());
+                auto rec = log_reader_.read_record();
+                
+                if (early_termination(rec)) {
+                  const auto & metadata = *fd_to_extent_metadata_.at((*files_it_)->extent.native_handle());
+                  if (metadata.is_sealed()) {
+                    throw std::runtime_error("Incomplete fragment in sealed log extent: " + metadata.path().string());
+                  }
+                  observe_incomplete_record(std::next(files_it_));
+                  validate_sealed_extents();
+                  truncate_incomplete_record(rec);
+                  state_ = state::COMPLETE;
+                  cb(nullptr, 0);
+                  return;
+                }
+                
+                if (!reading_first_record()) {
+                  ++record_number_;
+                } else {
+                  // Number of the first complete record in the first file.   The record in the first file have been
+                  // partial which we have to check the record reader about.
+                  record_number_ = starting_record_first_non_syncing_file_ + (log_reader_.partial_record_seen() ? 1 : 0);
+                }
+                if (record_number_ >= header_.start_index && record_to_first_block_.empty() &&
+                    record_number_ != header_.start_index) {
+                  throw std::runtime_error("First recovered log record starts after the log header");
+                }
+                // Track all extents touched, including continuation fragments.
+                // Only unsealed metadata may be reconstructed from the scan.
+                for (auto file = record_first_file_it_; file != std::next(files_it_); ++file) {
+                  observe_record(**file, record_number_, true);
+                }
+                if (record_number_ >= header_.start_index) {
+                  if (record_to_first_block_.full()) {
+                    record_to_first_block_.set_capacity((std::max)(2U*record_to_first_block_.capacity(), std::size_t(1000)));
+                  }
+                  record_to_first_block_.push_back(record_first_block_number_);
+                  // TODO: Perhaps we should allow this to be async
+                  cb(&rec, record_number_);
+                }
+                free_blocks(rec);
+                
+                // This is an approximation, the current block may only have padding
+                // remaining, so in fact the first block number of the next record may be block_number_ + 1.
+                record_first_block_number_ = block_number_;
+                record_first_file_it_ = files_it_;
+                log_reader_.run_all_enabled();
+                if (!log_reader_.can_read_record() && !log_reader_.record_in_progress()) {
+                  // Here we catch when the current block had only padding left,
+                  // so the next record begins in the next block (if either exists).
+                  ++record_first_block_number_;
+                  if ((*files_it_)->extent_size == offset_ + bytes_transferred) {
+                    // This was also the last block of the current file
+                    // so next record starts in next file
+                    ++record_first_file_it_;
+                  }
+                }
+              }
+              block_number_ += 1;
+              offset_ += bytes_transferred;
+            }
+          }
+
+          if (!files_.empty()) {
+            // Flush any remaining fragments through the reader.   We may have an
+            // incomplete record to delete
+            log_reader_.write_block(raft::slice(nullptr, 0));
+            log_reader_.run_all_enabled();
+            if (log_reader_.can_read_record()) {
+              auto rec = log_reader_.read_record();
+              if (!rec.empty() && rec[0].fragment().size() > 0) {
+                observe_incomplete_record(files_.end());
+                validate_sealed_extents();
+                truncate_incomplete_record(rec);
+              }
+            }
+          }
+
+          validate_sealed_extents();
+          // Only the tail may be unsealed, including a boundary shortened during
+          // repair. Runtime rollover seals it before allocating a successor.
+          state_ = state::COMPLETE;
+          cb(nullptr, 0);
+          while(true) {
+            return;
+          case state::COMPLETE:
+            ;
+          }
+        }
+      }
+
+      const log_header & header() const
+      {
+        return header_;
+      }
+
+      const boost::circular_buffer<std::size_t> & record_to_first_block() const
+      {
+        return record_to_first_block_;
+      }
+
+      uint64_t log_index_start() const
+      {
+        return (uint64_t) header_.start_index;
+      }
+
+      uint64_t log_index_end() const
+      {
+        return reading_first_record() ? (uint64_t) header_.start_index : record_number_ + 1;
+      }
+    };
+
+    class log_files : public log_files_base<log_files_multi_thread_policy_metafunction, log_header_store, raft::log::writable_file<log_files>>
+    {
+    public:
+      typedef log_files_initializer::extent_type extent_type;
+      typedef raft::log::writable_file<log_files> block_device_type;
+      typedef log_files_base<log_files_multi_thread_policy_metafunction, log_header_store, block_device_type> base_type;
+    private:
+      boost::asio::io_service & io_service_;
+      boost::filesystem::path log_directory_;
+      // Transfer the owner, not the directory itself: recovered metadata retains
+      // references to its stable address. It must outlive the metadata map below.
+      std::unique_ptr<log_directory> directory_;
+      std::size_t next_log_file_;
+      std::size_t blocks_per_extent_;
+      // Log Disk Infrastructure
+      std::map<int, std::unique_ptr<log_files_initializer::extent_metadata>> fd_to_extent_metadata_;
+
+    public:
+      log_files(log_files_initializer & init,
+                multi_thread_policy & policy)
+        :
+        base_type(policy.op_queue_mutex_, policy.op_queue_, init.my_cluster_id_, init.log_index_end(),
+                  std::move(init.header_store_)),
+        io_service_(init.io_service_),
+        log_directory_(init.log_directory_),
+        directory_(std::move(init.directory_)),
+        next_log_file_(init.next_log_file_),
+        blocks_per_extent_(8*1024)
+      {
+        fd_to_extent_metadata_ = std::move(init.fd_to_extent_metadata_);
+        std::vector<extent_type> files;
+        for(auto & f : init.files_) {
+          files.push_back(std::move(f->extent));
+        }
+        init.files_.clear();
+        for (auto & metadata : fd_to_extent_metadata_) {
+          if (!files.empty() && metadata.first == files.back().native_handle()) {
+            auto ec = metadata.second->activate();
+            if (ec) {
+              throw boost::system::system_error(ec, "activate recovered log extent");
+            }
+          } else {
+            metadata.second->deactivate();
+          }
+        }
+        if (0 == files.size()) {
+          files.emplace_back(create_extent(init.header_.start_index));
+        }
+        log_file_.reset(new block_device_type(*this, files.begin(), files.end(),
+                                              init.header_.start_index,
+                                              std::move(init.record_to_first_block_)));;
+        log_writer_.reset(new raft::leveldb::log_writer<block_device_type>(*log_file_.get()));
       }
 
       ~log_files()
       {
-	::close(log_header_fd_);
-	::close(log_fd_);
+        // Destroy file owners before their metadata; never close their raw handles
+        // here (the Asio file object owns and closes each descriptor).
+        log_writer_.reset();
+        log_file_.reset();
       }
 
-      void set_protocol(protocol_type & protocol)
+      void blocks_per_extent(std::size_t val)
       {
-        protocol_ = &protocol;
+        blocks_per_extent_ = val;
       }
-      
-      void handle_timer()
+
+      std::size_t blocks_per_extent() const
       {
-        this->thread_policy_dispatch();
-        // Sync to disk and let the protocol know when it's done
-        if (!log_sync_in_progress_ && last_log_index_synced_ < last_log_index_written_) {
-          BOOST_LOG_TRIVIAL(info) << "[raft::asio::log_files::handle_timer] Server(" << my_cluster_id_
-                                  << ") syncing log to disk";
-          log_sync_in_progress_ = true;
-          uint64_t idx = last_log_index_written_;
-          log_file_->flush_and_sync([this,idx](boost::system::error_code) {
-                                      BOOST_LOG_TRIVIAL(info) << "[raft::asio::log_files::handle_timer] Server(" << my_cluster_id_
-                                                              << ") log sync completed up to index " << idx;
-                                      this->protocol_->on_log_sync(idx);
-                                      this->last_log_index_synced_ = idx;
-                                      this->log_sync_in_progress_ = false;
-                                    });
+        return blocks_per_extent_;
+      }
+
+      extent_type create_extent(uint64_t log_index)
+      {
+        for (const auto & previous : fd_to_extent_metadata_) {
+          if (!previous.second->is_sealed()) {
+            throw boost::system::system_error({EINVAL, boost::system::generic_category()},
+                                              "create log extent before predecessor is sealed");
+          }
+        }
+        const auto id = next_log_file_++;
+        const auto path = log_directory_ / log_files_initializer::extent_metadata::unsealed_path(id, log_index);
+        int fd = ::open(path.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, S_IRUSR | S_IWUSR);
+        if (fd == -1) {
+          throw boost::system::system_error({errno, boost::system::generic_category()}, "create log extent");
+        }
+        auto metadata = std::make_unique<log_files_initializer::extent_metadata>(*directory_, fd, path, id, log_index);
+        extent_type file(*metadata, io_service_, fd);
+        boost::system::error_code ec;
+        file_ops::sync(fd, ec);
+        if (!ec) {
+          directory_->sync_directory(ec);
+        }
+        if (ec) {
+          throw boost::system::system_error(ec, "publish new log extent");
+        }
+        fd_to_extent_metadata_.emplace(fd, std::move(metadata));
+        return file;
+      }
+
+      void delete_extent(extent_type && f)
+      {
+        int fd = f.native_handle();
+        auto it = fd_to_extent_metadata_.find(fd);
+        if(fd_to_extent_metadata_.end() != it) {
+          boost::filesystem::remove(it->second->path());
+          boost::system::error_code ec;
+          directory_->sync_directory(ec);
+          if (ec) {
+            throw boost::system::system_error(ec, "delete log extent");
+          }
+          f.close(ec);
+          if (ec) {
+            throw boost::system::system_error(ec, "close deleted log extent");
+          }
+          fd_to_extent_metadata_.erase(fd);
+        } else {
+          BOOST_LOG_TRIVIAL(error) << "[log_files::delete_extent] Server(" << my_cluster_id_
+                                   << ") Request to delete unknown file descriptor " << fd;
+          throw boost::system::system_error({EBADF, boost::system::generic_category()}, "delete unknown log extent");
         }
       }
 
-      void process_header(uint64_t current_term, uint64_t voted_for)
+      void write(extent_type & f, uint64_t log_index)
       {
-	BOOST_LOG_TRIVIAL(info) << "Server(" << my_cluster_id_ <<
-	  ") raft::asio::tcp_server request to sync log header current_term=" << current_term <<
-	  " voted_for=" << voted_for;
-	header_.current_term = current_term;
-	header_.voted_for = voted_for;
-	log_header_file_->async_write(boost::asio::buffer(&header_, sizeof(header_)),
-				      [this](boost::system::error_code ec, std::size_t bytes_transferred) mutable {
-					BOOST_LOG_TRIVIAL(info) << "[raft::asio::log_files::process_header] Server(" << this->my_cluster_id_ <<
-					  ") completed sync log header sync";
-					this->protocol_->on_log_header_sync();
-				      });
+        int fd = f.native_handle();
+        auto it = fd_to_extent_metadata_.find(fd);
+        BOOST_ASSERT(it != fd_to_extent_metadata_.end());
+        BOOST_ASSERT(it->second->log_index_start() <= log_index);
+        BOOST_ASSERT(it->second->log_index_end() <= log_index);
+        auto ec = it->second->activate();
+        if (ec) {
+          throw boost::system::system_error(ec, "unseal log extent for append");
+        }
+        it->second->log_index_end(log_index);
       }
 
-      void process_record(std::pair<boost::asio::const_buffer, raft::util::call_on_delete> && serialize_bufs, uint64_t log_index)
+      void unwrite(extent_type & f, uint64_t log_index)
       {
-        for(auto it = boost::asio::buffer_sequence_begin(serialize_bufs.first), e = boost::asio::buffer_sequence_end(serialize_bufs.first);
-            it != e; ++it) {
-          log_writer_->append_record(boost::asio::buffer_cast<const uint8_t *>(*it),
-                                     boost::asio::buffer_size(*it));
+        int fd = f.native_handle();
+        auto it = fd_to_extent_metadata_.find(fd);
+        BOOST_ASSERT(it != fd_to_extent_metadata_.end());
+        BOOST_ASSERT(log_index >= it->second->log_index_start());
+        const auto last_index = log_index > it->second->log_index_start() ? log_index - 1 : log_index;
+        BOOST_ASSERT(it->second->log_index_end() >= last_index);
+        it->second->log_index_end(last_index);
+      }
+    };
+
+    template<typename _Messages, typename _Serialization, typename _ConfigurationManager>
+    class in_memory_log_initializer
+    {
+    public:
+      typedef typename _Messages::log_entry_type log_entry_type;
+      typedef serialization<_Messages, _Serialization> serialization_type;
+      typedef _ConfigurationManager configuration_manager_type;
+      typedef protocol_initializer<configuration_manager_type, _Messages> protocol_initializer_type;
+    private:
+      protocol_initializer_type protocol_initializer_;
+      std::deque<std::pair<const log_entry_type *, raft::util::call_on_delete>> entries_;
+      std::chrono::steady_clock::time_point now_;
+    public:
+      in_memory_log_initializer(configuration_manager_type & config_manager,
+                                std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now())
+        :
+        protocol_initializer_(config_manager),
+        now_(now)
+      {
+      }
+
+      void on_log_record(const std::vector<raft::leveldb::fragment_read_result> * rec,
+                         uint64_t idx)
+      {
+        if (rec) {
+          // TODO: is there a way to avoid the copy here?   Memory
+          // management due to multiple entries in a block is a problem as well as deserializing from
+          // potentially non-contiguous buffers/blocks.
+          std::size_t sz=0;
+          for(auto & f : *rec) {
+            sz += f.fragment().size();
+          }
+          auto buf = new uint8_t [sz];
+          auto deleter = [buf] () { delete [] buf; };
+          sz = 0;
+          for(auto & f : *rec) {
+            ::memcpy(buf + sz, f.fragment().data(), f.fragment().size());
+            sz += f.fragment().size();
+          }
+          boost::asio::const_buffer abuf = boost::asio::buffer(buf, sz);
+          auto le = serialization_type::deserialize_log_entry(abuf, std::move(deleter));
+          protocol_initializer_.on_log_entry(idx, *le.first, now_);
+          entries_.push_back(std::move(le));
         }
-        BOOST_ASSERT(log_index >= last_log_index_written_);
-        last_log_index_written_ = log_index+1;
+      }
+
+      std::deque<std::pair<const log_entry_type *, raft::util::call_on_delete>> take()
+      {
+        auto tmp = std::move(entries_);
+        return tmp;
       }
     };
 
     template<typename _Messages, typename _Builders, typename _Serialization, typename _StateMachine>
-    class tcp_server : public raft::log_header_write
+    class tcp_server
     {
     public:
+      typedef log_files log_files_type;
       typedef tcp_server<_Messages, _Builders, _Serialization, _StateMachine> this_type;
       typedef typename _Messages::log_entry_type log_entry_type;
       typedef typename _Messages::log_entry_traits_type::const_arg_type log_entry_const_arg_type;
       typedef serialization<_Messages, _Serialization> serialization_type;
-      typedef protocol_box_thread<_Messages, _Builders, _Serialization, _StateMachine, this_type, this_type> raft_protocol_type;
+      typedef protocol_box_thread<_Messages, _Builders, _Serialization, _StateMachine, this_type, log_files_type> raft_protocol_type;
       typedef typename raft_protocol_type::state_machine_type state_machine_type;
+      typedef typename raft_protocol_type::checkpoint_data_store_type checkpoint_data_store_type;
+      typedef typename raft_protocol_type::configuration_manager_type configuration_manager_type;
       typedef raft_client<_Messages, _Builders, _Serialization, raft_protocol_type, raft_protocol_type> raft_client_type;
       typedef typename raft_client_type::dispatcher_type client_dispatcher_type;
       typedef peer_dispatcher<raft_protocol_type, _Serialization> peer_dispatcher_type;
       typedef raft_receiver<peer_dispatcher_type> peer_receiver_type;
-      typedef log_files<raft_protocol_type> log_files_type;
+      typedef typename raft_protocol_type::communicator_type communicator_type;
     private:
       boost::asio::io_service & io_service_;
       boost::asio::deadline_timer timer_;
+
+      // Thread policy object includes thread communication
+      multi_thread_policy policy_;      
 
       // Network Infrastructure
       boost::asio::ip::tcp::acceptor peer_listener_;
@@ -1688,12 +2319,26 @@ namespace raft {
       boost::asio::ip::tcp::endpoint client_listen_endpoint_;
       std::set<std::unique_ptr<raft_client_type>> clients_;
 
+      // Configuration manager
+      configuration_manager_type config_manager_;
+
+      // Checkpoint store
+      multi_thread_checkpoint_policy::service_type checkpoint_service_;
+      checkpoint_data_store_type store_;      
+
       // // Log Disk Infrastructure
       std::unique_ptr<log_files_type> log_files_;
       uint64_t my_cluster_id_;
       std::unique_ptr<raft_protocol_type> protocol_;
 
-      typename raft_protocol_type::communicator_type comm_;
+      // Log initialization Infrastructure
+      std::unique_ptr<log_files_initializer> extent_initializer_;
+      std::unique_ptr<in_memory_log_initializer<_Messages, _Serialization, configuration_manager_type>> log_initializer_;
+      std::pair<const log_entry_type *, raft::util::call_on_delete> initial_config_;
+      
+      communicator_type comm_;
+
+      std::atomic<bool> shutdown_;
 
       void handle_timer(boost::system::error_code ec)
       {
@@ -1704,17 +2349,40 @@ namespace raft {
         
 	if (!!protocol_) {
           protocol_->handle_timer();
-          log_files_->handle_timer();
+          log_files_->handle_timer([this] (uint64_t idx) { this->protocol_->on_log_sync(idx); });
 	}
-        
-        timer_.expires_from_now(boost::posix_time::milliseconds(1));
-        timer_.async_wait(std::bind(&tcp_server::handle_timer, this, std::placeholders::_1));
+
+        if (!shutdown_.load()) {
+          timer_.expires_from_now(boost::posix_time::milliseconds(1));
+          timer_.async_wait(std::bind(&tcp_server::handle_timer, this, std::placeholders::_1));
+        } else {
+          // Use error code to prevent exception
+          boost::system::error_code ec;
+          peer_listener_.close(ec);
+          client_listener_.close(ec);
+          BOOST_LOG_TRIVIAL(info) << "[raft::asio::tcp_server::handle_timer] Server(" << my_cluster_id_ << ") shutdown peer and client listeners";
+          
+          for(auto & c : clients_) {
+            c->shutdown();
+          }
+          BOOST_LOG_TRIVIAL(info) << "[raft::asio::tcp_server::handle_timer] Server(" << my_cluster_id_ << ") shutdown all clients";
+          
+          timer_.cancel();
+          
+          if (!!protocol_) {
+            protocol_->shutdown();
+            BOOST_LOG_TRIVIAL(info) << "[raft::asio::tcp_server::handle_timer] Server(" << my_cluster_id_ << ") shutdown protocol instance";
+          }
+          comm_.shutdown();
+          BOOST_LOG_TRIVIAL(info) << "[raft::asio::tcp_server::handle_timer] Server(" << my_cluster_id_ << ") shutdown peer communicator";
+        }
       }
       
       void peer_handle_accept(boost::system::error_code ec)
       {
 	if (ec) {
-	  BOOST_LOG_TRIVIAL(warning) << "raft::asio::tcp_server failed accepting connection: " << ec;
+          BOOST_LOG_TRIVIAL(warning) << "[raft::asio::tcp_server::peer_handle_accept] Server(" << my_cluster_id_
+                                     << ") failed accepting connection: " << ec;
 	  return;
 	}
 	
@@ -1728,7 +2396,8 @@ namespace raft {
       void client_handle_accept(boost::system::error_code ec)
       {
 	if (ec) {
-	  BOOST_LOG_TRIVIAL(warning) << "raft::asio::tcp_server failed accepting connection: " << ec;
+          BOOST_LOG_TRIVIAL(warning) << "[raft::asio::tcp_server::client_handle_accept] Server(" << my_cluster_id_
+                                     << ") failed accepting connection: " << ec;
 	  return;
 	}
 	
@@ -1755,6 +2424,31 @@ namespace raft {
         
       }
 
+      void initialize_protocol_from_log(const raft::leveldb::record_reader::record_type * rec,
+                                        uint64_t record_number)
+      {
+        if (rec != nullptr) {
+          log_initializer_->on_log_record(rec, record_number);
+        } else {
+          log_files_.reset(new log_files_type(*extent_initializer_, policy_));
+          // Temporary(?) logic to be backward compatible with construct to seeds the
+          // log with a config.
+          auto entries = log_initializer_->take();
+          if (entries.size() || initial_config_.first == nullptr) {
+            protocol_.reset(new raft_protocol_type(policy_, config_manager_, std::move(entries), extent_initializer_->header(), comm_, *this, *log_files_.get(), store_));
+          } else {
+            protocol_.reset(new raft_protocol_type(policy_, config_manager_, std::move(initial_config_), comm_, *this, *log_files_.get(), store_));
+          }
+          log_initializer_.reset();
+          extent_initializer_.reset();
+          // Setup periodic timer callbacks from ASIO (we need timers to process reading log and checkpoint as part of
+          // starting up the protocol).
+          timer_.expires_from_now(boost::posix_time::milliseconds(my_cluster_id_*100));
+          timer_.async_wait(std::bind(&tcp_server::handle_timer, this, std::placeholders::_1));
+          protocol_->start([this](std::chrono::time_point<std::chrono::steady_clock> clock_now) { this->post_checkpoint_init(); });
+        }
+      }
+
     public:
       tcp_server(boost::asio::io_service & ios,
 		 uint64_t server_id,
@@ -1765,40 +2459,39 @@ namespace raft {
 	:
 	io_service_(ios),
 	timer_(io_service_),
+        policy_(server_id),
 	peer_listener_(io_service_, e),
 	peer_listen_socket_(io_service_),
 	client_listener_(io_service_, client_endpoint),
 	client_listen_socket_(io_service_),
+        config_manager_(server_id),
+        checkpoint_service_(ios, policy_.op_queue_mutex_, policy_.op_queue_),
+        store_(checkpoint_service_, log_directory),
 	comm_(io_service_, e),
-        my_cluster_id_(server_id)
+        my_cluster_id_(server_id),
+        extent_initializer_(std::make_unique<log_files_initializer>(ios, server_id, log_directory)),
+        log_initializer_(std::make_unique<in_memory_log_initializer<_Messages, _Serialization, configuration_manager_type>>(config_manager_)),
+        initial_config_(std::move(config)),
+        shutdown_(false)
       {
-        log_files_.reset(new log_files_type(ios, server_id, log_directory));
-        protocol_.reset(new raft_protocol_type(ios, server_id, std::move(config), comm_, *this, *this, log_directory));
-        log_files_->set_protocol(*protocol_);
-	// Setup periodic timer callbacks from ASIO (we need timers to process reading log and checkpoint as part of
-        // starting up the protocol).
-	timer_.expires_from_now(boost::posix_time::milliseconds(my_cluster_id_*100));
-	timer_.async_wait(std::bind(&tcp_server::handle_timer, this, std::placeholders::_1));
-        protocol_->start([this](std::chrono::time_point<std::chrono::steady_clock> clock_now) { this->post_checkpoint_init(); });
+        extent_initializer_->start([this](const raft::leveldb::record_reader::record_type * rec, uint64_t record_number) {
+          this->initialize_protocol_from_log(rec, record_number);
+        });
       }
 
       ~tcp_server()
       {
-	// Use error code to prevent exception
-	boost::system::error_code ec;
-	peer_listener_.close(ec);
+        shutdown();
       }
 
-      void async_write_log_header(uint64_t current_term, uint64_t voted_for) override
+      void shutdown()
       {
-        log_files_->async_write_log_header(current_term, voted_for);
+        if (!shutdown_.load()) {
+          BOOST_LOG_TRIVIAL(info) << "[raft::asio::tcp_server::shutdown] Server(" << my_cluster_id_ << ") received shutdown request";
+        }
+        shutdown_.store(true);
       }
-
-      void append_record(std::pair<boost::asio::const_buffer, raft::util::call_on_delete> && serialize_bufs, uint64_t log_index)
-      {
-        log_files_->append_record(std::move(serialize_bufs), log_index);
-      }
-
+      
       void checkpoint_interval(uint32_t val)
       {
         protocol_->checkpoint_interval(val);

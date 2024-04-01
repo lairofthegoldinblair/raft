@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include <boost/assert.hpp>
 #include <boost/circular_buffer.hpp>
 #include <boost/endian/arithmetic.hpp>
 

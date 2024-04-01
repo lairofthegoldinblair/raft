@@ -3,49 +3,50 @@
 
 #include <deque>
 
+#include "constants.hh"
 #include "slice.hh"
 #include "util/call_on_delete.hh"
 
 namespace raft {
 
-  // TODO: FIX
-  class log_header_write
-  {
-  public:
-    virtual ~log_header_write() {};
-    virtual void async_write_log_header(uint64_t current_term, uint64_t voted_for) =0;
-  };
-
   // Probably template out the Raft log header stuff (current_term_ and voted_for_).
-  template<typename _LogEntry, typename _LogEntryTraits>
+  template<typename _LogEntry, typename _LogEntryTraits, typename _BackingStore>
   class in_memory_log
   {
   public:
+    typedef _BackingStore backing_store_type;
     typedef uint64_t index_type;
     typedef _LogEntry entry_type;
     typedef _LogEntryTraits traits_type;
   private:
+    backing_store_type & store_;
     index_type start_index_;
     std::deque<std::pair<const entry_type *, raft::util::call_on_delete>> entries_;
     uint64_t current_term_;
     uint64_t voted_for_;
-    log_header_write * writer_;
     
   public:
-    // TODO: voted_for_ initialization should use raft::server::INVALID_PEER_ID.
-    in_memory_log()
+    in_memory_log(backing_store_type & store)
       :
+      store_(store),
       start_index_(0),
       current_term_(0),
-      voted_for_(std::numeric_limits<uint64_t>::max()),
-      writer_(nullptr)
+      voted_for_(INVALID_PEER_ID)
     {
     }
 
-    // TODO: Fix.  I don't like this way of doing things.
-    void set_log_header_writer(log_header_write * writer)
+    in_memory_log(backing_store_type & store,
+                  std::deque<std::pair<const entry_type *, raft::util::call_on_delete>> && entries,
+                  index_type start_index,
+                  uint64_t current_term,
+                  uint64_t voted_for)
+      :
+      store_(store),
+      start_index_(start_index),
+      entries_(std::move(entries)),
+      current_term_(current_term),
+      voted_for_(voted_for)
     {
-      writer_ = writer;
     }
 
     /**
@@ -90,11 +91,10 @@ namespace raft {
       return voted_for_;
     }
 
-    void sync_header()
+    template<typename _Callback>
+    void sync_header(_Callback && cb)
     {
-      if (writer_ != nullptr) {
-	writer_->async_write_log_header(current_term_, voted_for_);
-      }
+      store_.sync_header(current_term_, voted_for_, start_index_, std::move(cb));
     }
 
     /*
@@ -173,19 +173,22 @@ namespace raft {
     /**
      * Throw away the entries of the log in the range [index_begin(), idx)
      */
-    void truncate_prefix(index_type idx)
+    template<typename _Callback>
+    void truncate_prefix(index_type idx, _Callback && cb)
     {
       index_type i = start_index_;
       while(i++ < idx && !entries_.empty()) {
 	entries_.pop_front();
       }
       start_index_ = idx;
+      store_.truncate_prefix(idx, std::move(cb));
     }
 
     /**
      * Throw away the entries of the log in the range [idx, index_end())
      */
-    void truncate_suffix(index_type idx)
+    template<typename _Callback>
+    void truncate_suffix(index_type idx, _Callback && cb)
     {
       index_type last = index_end();
       while (idx++ < last && !entries_.empty()) {
@@ -194,6 +197,18 @@ namespace raft {
 	// put it at the back of entries_.
 	entries_.pop_back();
       }
+      store_.truncate_suffix(idx, std::move(cb));
+    }
+
+    /**
+     * Throw away the entire log and set it to begin at idx
+     */
+    template<typename _Callback>
+    void clear(index_type idx, _Callback && cb)
+    {
+      entries_.clear();
+      start_index_ = idx;
+      store_.clear(idx, std::move(cb));
     }
   };
 }

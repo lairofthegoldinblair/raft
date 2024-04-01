@@ -86,6 +86,33 @@ namespace raft {
         return str.str();
       }
 
+      static std::string vote_request(const vote_request_arg_type & msg)
+      {
+        std::stringstream str;
+        str << "{ "
+            << "\"request_id\": " << vote_request_traits_type::request_id(msg)
+            << ", \"recipient_id\": " << vote_request_traits_type::recipient_id(msg)
+            << ", \"term_number\": " << vote_request_traits_type::term_number(msg)
+            << ", \"candidate_id\": " << vote_request_traits_type::candidate_id(msg)
+            << ", \"log_index_end\": " << vote_request_traits_type::log_index_end(msg)
+            << ", \"last_log_term\": " << vote_request_traits_type::last_log_term(msg)
+            << " }";
+        return str.str();
+      }
+
+      static std::string vote_response(const vote_response_arg_type & msg)
+      {
+        std::stringstream str;
+        str << "{ "
+            << "\"peer_id\": " << vote_response_traits_type::peer_id(msg)
+            << ", \"term_number\": " << vote_response_traits_type::term_number(msg)
+            << ", \"request_term_number\": " << vote_response_traits_type::request_term_number(msg)
+            << ", \"request_id\": " << vote_response_traits_type::request_id(msg)
+            << ", \"granted\": " << (vote_response_traits_type::granted(msg) ? "true" : "false")
+            << " }";
+        return str.str();
+      }
+
       static std::string append_checkpoint_chunk_request(const append_checkpoint_chunk_request_arg_type & msg)
       {
         std::stringstream str;

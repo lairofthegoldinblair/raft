@@ -1,7 +1,6 @@
 #define BOOST_TEST_MODULE LinearizabilityTests
 #include "flatbuffers/raft_flatbuffer_messages.hh"
 #include "flatbuffers/serialization.hh"
-#include "log.hh"
 #include "native/messages.hh"
 #include "native/serialization.hh"
 #include "state_machine/session.hh"
@@ -173,7 +172,7 @@ struct protocol_mock
   typedef typename messages_type::log_entry_type log_entry_type;
   typedef typename messages_type::log_entry_traits_type log_entry_traits_type;
   typedef typename messages_type::log_entry_traits_type::const_arg_type log_entry_const_arg_type;
-  typedef raft::in_memory_log<log_entry_type, log_entry_traits_type> log_type;
+  typedef typename raft::test::in_memory_log_metafunction::template apply<log_entry_type, log_entry_traits_type>::type log_type;
   typedef typename log_type::index_type log_index_type;
   typedef typename std::function<void(log_entry_const_arg_type, uint64_t, std::size_t)> response_type;
   typedef raft::test::in_memory_checkpoint_data_store<messages_type> checkpoint_data_store;
@@ -185,11 +184,18 @@ struct protocol_mock
   // Last committed index is ALWAYS equal to log.index_end()
   uint64_t last_committed_index_=0;
   response_type state_machine_;
+  raft::test::log_header_write_test log_backing_store_;
   log_type log;
   uint64_t term=1;
   uint64_t cluster_clock = 1000000;
   bool is_leader = false;
   uint64_t leader_id_ = 100;
+
+  protocol_mock()
+    :
+    log(log_backing_store_)
+  {
+  }
 
   uint64_t leader_id() const
   {
@@ -331,6 +337,15 @@ struct logger
   {
   }
 
+  bool is_checkpoint_complete() const
+  {
+    if (commands_it_ == commands.end()) {
+      return true;
+    }
+    auto it = commands_it_;
+    return ++it == commands.end();
+  }
+
   template<typename _Callback>
   bool checkpoint(std::chrono::time_point<std::chrono::steady_clock> clock_now,
                   checkpoint_data_ptr ckpt,
@@ -355,12 +370,13 @@ struct logger
       case checkpoint_state::WRITE_COMMAND_SIZE:
         checkpoint_state_ = checkpoint_state::WRITE_COMMAND;
         ckpt->write(clock_now, reinterpret_cast<const uint8_t *>(commands_it_->c_str()), commands_it_->size(),
-                    [cb = std::move(cb)](std::chrono::time_point<std::chrono::steady_clock> clock_now) { cb(clock_now, false); });
+                    [cb = std::move(cb), complete=is_checkpoint_complete()](std::chrono::time_point<std::chrono::steady_clock> clock_now) { cb(clock_now, complete); });
         return false;
       case checkpoint_state::WRITE_COMMAND:
         ;      
       }
     }
+    cb(clock_now, true);
     return true;
   }
   void restore_checkpoint_block(raft::slice && s, bool is_final)
@@ -919,7 +935,10 @@ struct SessionManagerTestFixture : public raft::test::RaftTestFixtureBase<_TestT
   typedef typename _TestType::messages_type::client_result_type client_result_type;
   typedef communicator_mock<messages_type> client_communicator_type;
   typedef logger<messages_type, serialization_type> state_machine_type;
-  typedef raft::protocol<raft::test::generic_communicator_metafunction, raft::test::in_memory_checkpoint_metafunction, messages_type> raft_type;
+  typedef raft::protocol<raft::test::generic_communicator_metafunction,
+                         raft::test::in_memory_checkpoint_metafunction,
+                         raft::test::in_memory_log_metafunction,
+                         messages_type> raft_type;
   typedef typename raft::state_machine::client_session_manager<messages_type, builders_type, serialization_type, raft_type, client_communicator_type, state_machine_type> session_manager_type;
 
   client_communicator_type communicator;
@@ -1174,6 +1193,10 @@ struct SessionManagerTestFixture : public raft::test::RaftTestFixtureBase<_TestT
                                           uint64_t log_index,
                                           const base_state & base)
   {
+    BOOST_CHECK(this->protocol->log_truncate_prefix_required());
+    this->log_header_write_.truncate_prefix_completion_(this->now);
+    BOOST_CHECK(!this->protocol->log_truncate_prefix_required());
+
     auto is_async = state_machine.async;
     if (!is_async) {
       BOOST_TEST(this->protocol->applied_index() == this->protocol->commit_index());
@@ -1464,7 +1487,7 @@ struct SessionManagerTestFixture : public raft::test::RaftTestFixtureBase<_TestT
         BOOST_TEST(messages_type::client_result_not_leader() == cr);
         if (2 == expected) {
           BOOST_TEST(this->protocol->log_header_sync_required());
-          this->protocol->on_log_header_sync(this->now);
+          this->log_header_write_.callback_(this->now);
         }
       } else {
         auto resp = append_entry_response_builder().request_id(req_request_id).recipient_id(expected).term_number(term).request_term_number(term).index_begin(0).index_end(client_index).success(true).finish();
@@ -1690,7 +1713,7 @@ struct SessionManagerTestFixture : public raft::test::RaftTestFixtureBase<_TestT
       expected += 1;
       this->comm.q.pop_back();
     }
-    this->become_follower_with_vote_request(term+1, 5, term);
+    this->become_follower_with_vote_request(term+1, 5, term, 1);
     BOOST_TEST(called);
     BOOST_TEST(cr == messages_type::client_result_not_leader());
   }
@@ -1702,16 +1725,19 @@ struct SessionManagerTestFixture : public raft::test::RaftTestFixtureBase<_TestT
   {
     // Glue log to log_header_write
     typename raft_type::communicator_type comm2;
-    typename raft_type::log_type l2;
-    std::shared_ptr<raft_type> protocol2;
     raft::test::log_header_write_test log_header_write2;
+    typename raft_type::log_type l2(log_header_write2);
+    std::shared_ptr<raft_type> protocol2;
     client_communicator_type communicator2;
     state_machine_type state_machine2;
 
-    l2.set_log_header_writer(&log_header_write2);
     protocol2.reset(new raft_type(comm2, l2, this->store, *this->cm.get(), this->now));
     bool restored=false;
     protocol2->start(this->now, [&restored](std::chrono::time_point<std::chrono::steady_clock> clock_now){ BOOST_TEST(!restored); restored = true; });
+    // Complete async log clear
+    BOOST_CHECK(protocol2->set_checkpoint_header_log_clear_required());
+    log_header_write2.callback_(this->now);
+    BOOST_CHECK(!protocol2->set_checkpoint_header_log_clear_required());    
     if(this->store.asynchronous()) {
       // Loading checkpoint is going to read this many blocks
       std::size_t num_blocks = (this->store.last_checkpoint()->size() + this->store.block_size() - 1)/this->store.block_size();
@@ -1808,6 +1834,10 @@ struct SessionManagerTestFixture : public raft::test::RaftTestFixtureBase<_TestT
     BOOST_TEST(5U == this->l.index_begin());
     BOOST_TEST(5U == this->l.index_end());
     BOOST_TEST(this->l.empty());
+
+    BOOST_CHECK(this->protocol->log_truncate_prefix_required());
+    this->log_header_write_.truncate_prefix_completion_(this->now);
+    BOOST_CHECK(!this->protocol->log_truncate_prefix_required());
 
     // Validate the checkpoint by restoring to a temporary state machine
     std::vector<std::string> expected_state({ "foo", "bar" });

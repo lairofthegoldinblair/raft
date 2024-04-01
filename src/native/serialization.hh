@@ -477,6 +477,12 @@ namespace raft {
       }
     
       static std::pair<raft::slice, raft::util::call_on_delete> serialize(const raft::native::log_entry<raft::native::configuration_description>& entry);
+      static std::pair<const raft::native::log_entry<raft::native::configuration_description> *, raft::util::call_on_delete> deserialize_log_entry(std::pair<raft::slice, raft::util::call_on_delete> && b)
+      {
+        auto entry = new raft::native::log_entry<raft::native::configuration_description>;
+        deserialize_helper(b.first.share(), *entry);
+        return std::make_pair(entry, [entry] () { delete entry; });
+      }
 	
       static raft::native::messages::vote_request_type deserialize_vote_request(std::pair<raft::slice, raft::util::call_on_delete> && b)
       {
@@ -923,18 +929,18 @@ namespace raft {
 	return std::pair<raft::slice, raft::util::call_on_delete>(raft::slice(ptr, sz), [ptr]() { delete [] ptr; });
       }
 
-      static raft::native::checkpoint_header deserialize_checkpoint_header(std::pair<raft::slice, raft::util::call_on_delete> && b)
+      static std::pair<const raft::native::checkpoint_header *, raft::util::call_on_delete> deserialize_checkpoint_header(std::pair<raft::slice, raft::util::call_on_delete> && b)
       {
-        raft::native::checkpoint_header header;
+        raft::native::checkpoint_header * header = new raft::native::checkpoint_header;
 	BOOST_ASSERT(b.first.size() >= sizeof(little_checkpoint_header));
 	auto buf = reinterpret_cast<const little_checkpoint_header *>(b.first.data());
-	header.log_entry_index_end = buf->log_entry_index_end;
-	header.last_log_entry_term = buf->last_log_entry_term;
-	header.last_log_entry_cluster_time = buf->last_log_entry_cluster_time;
-	header.configuration.index = buf->configuration_index;
+	header->log_entry_index_end = buf->log_entry_index_end;
+	header->last_log_entry_term = buf->last_log_entry_term;
+	header->last_log_entry_cluster_time = buf->last_log_entry_cluster_time;
+	header->configuration.index = buf->configuration_index;
 	std::size_t sz = sizeof(little_checkpoint_header);
-	sz += deserialize_helper(b.first+sz, header.configuration.description);
-        return header;
+	sz += deserialize_helper(b.first+sz, header->configuration.description);
+        return std::pair<const raft::native::checkpoint_header *, raft::util::call_on_delete>(header, [header] () { delete header; });
       }
     };
     

@@ -10,17 +10,69 @@
 #include <boost/log/trivial.hpp>
 
 #include "configuration.hh"
-#include "log.hh"
+#include "constants.hh"
 #include "peer.hh"
 #include "slice.hh"
 #include "util/call_on_delete.hh"
 #include "util/json.hh"
 
 // General TODO:
-// log_entry_type::entry should probably be async since we shouldn't assume the entire log can fit into memory.
+// log_entry_type::entry should eventually be async since we shouldn't assume the entire log can fit into memory.
 
 namespace raft {
 
+  template<typename _ConfigurationManager, typename _Messages>
+  class protocol_initializer
+  {
+  public:
+    // Log types
+    typedef _Messages messages_type;
+    typedef typename messages_type::log_entry_type log_entry_type;
+    typedef typename messages_type::log_entry_traits_type log_entry_traits_type;
+
+    // Configuration types
+    typedef _ConfigurationManager configuration_manager_type;
+    typedef typename configuration_manager_type::configuration_type configuration_type;
+
+    // JSON printer
+    typedef raft::util::json<messages_type> json_type;
+
+  private:
+    // State related to configuration management
+    configuration_manager_type & configuration_;
+    
+    const configuration_type & configuration() const
+    {
+      return configuration_.configuration();
+    }
+
+    std::size_t my_cluster_id() const
+    {
+      return configuration().my_cluster_id();
+    }
+
+  public:
+    protocol_initializer(configuration_manager_type & config_manager)
+      :
+      configuration_(config_manager)
+    {
+    }
+
+    void on_log_entry(uint64_t idx,
+                      const log_entry_type & e,
+                      std::chrono::time_point<std::chrono::steady_clock> now)
+    {
+      if (log_entry_traits_type::is_configuration(&e)) {
+        BOOST_LOG_TRIVIAL(info) << "[protocol_initializer::on_log_entry] Server(" << my_cluster_id() << ") loading configuration at index " << idx
+                                << " during initial log scan " << json_type::log_entry(e);
+        configuration_.add_logged_description(idx, e, now);
+      } else {
+        BOOST_LOG_TRIVIAL(trace) << "[protocol_initializer::on_log_entry] Server(" << my_cluster_id() << ") log entry at index " << idx
+                                 << " during initial log scan " << json_type::log_entry(e);
+      }
+    }
+  };
+  
   /**
    * cluster_clock - A consistent cluster-wide clock
    *
@@ -90,6 +142,10 @@ namespace raft {
     uint64_t term;
     // The request_id we are responding to
     uint64_t request_id;
+    // Address of the leader that we are responding to.  Unfortunately we
+    // need to store this for the special case of a logged stable configuration
+    // that excludes the current leader.
+    std::string leader_address;
   };
 
   class append_checkpoint_chunk_response_continuation
@@ -189,6 +245,8 @@ namespace raft {
     // JSON printer
     typedef raft::util::json<messages_type> json_type;
 
+    enum class last_checkpoint_state : uint8_t { EMPTY, TRUNCATING_LOG, COMMITTING, COMMITTED, LOADING, LOADED, APPLYING, APPLIED };
+
   private:
     protocol_type * protocol()
     {
@@ -223,14 +281,17 @@ namespace raft {
     checkpoint_data_store_type & store_;
     // Interface to state machine for restoring checkpoint
     std::function<void(const checkpoint_block_type &, bool)> state_machine_;
-  
+    // State of the last checkpoint in the store
+    last_checkpoint_state last_checkpoint_state_;
+    
     server_checkpoint(checkpoint_data_store_type & store)
       :
       last_checkpoint_index_end_(0),
       last_checkpoint_term_(0),
       last_checkpoint_cluster_time_(0),
       store_(store),
-      state_machine_([](const checkpoint_block_type &, bool) { })
+      state_machine_([](const checkpoint_block_type &, bool) { }),
+      last_checkpoint_state_(!store_.last_checkpoint() ? last_checkpoint_state::EMPTY : last_checkpoint_state::COMMITTED)
     {
     }
     friend _Protocol;
@@ -355,6 +416,8 @@ namespace raft {
     template<typename _Callback>
     void internal_checkpoint_sync_load(std::chrono::time_point<std::chrono::steady_clock> clock_now, _Callback && cb)
     {
+        BOOST_LOG_TRIVIAL(info) << "Server(" << protocol()->my_cluster_id() << ") at term " << protocol()->current_term() <<
+          " checkpoint committed to checkpoint store, loading";
         // We need to load the checkpoint before sending the response because we may need the configuration
         // to tell us to whom to send the response...
         auto cont = std::move(checkpoint_chunk_response_sync_continuations_[0]);
@@ -366,6 +429,8 @@ namespace raft {
 
     void internal_complete_checkpoint_sync(const append_checkpoint_chunk_response_continuation & cont)
     {
+      BOOST_LOG_TRIVIAL(info) << "Server(" << protocol()->my_cluster_id() << ") at term " << protocol()->current_term() <<
+        " checkpoint loaded, sending checkpoint chunk response.";
       BOOST_ASSERT(current_checkpoint_);
       protocol()->send_append_checkpoint_chunk_response(cont);
       current_checkpoint_.reset();
@@ -381,6 +446,7 @@ namespace raft {
                                                         });
       } else {
         state_machine_(std::move(block), true);
+        last_checkpoint_state_ = last_checkpoint_state::APPLIED;
         cb(clock_now);
       }
     }
@@ -446,6 +512,18 @@ namespace raft {
     }
 
     template<typename _Callback>
+    void commit_checkpoint(checkpoint_data_ptr ckpt,
+                             std::chrono::time_point<std::chrono::steady_clock> clock_now,
+                             _Callback && cb)
+    {
+      last_checkpoint_state_ = last_checkpoint_state::COMMITTING;
+      store_.commit(clock_now, ckpt, [this, cb = std::move(cb)](std::chrono::time_point<std::chrono::steady_clock> clock_now) {
+                                       this->last_checkpoint_state_ = last_checkpoint_state::COMMITTED;
+                                       cb(clock_now);
+                                     });    
+    }
+    
+    template<typename _Callback>
     bool complete_checkpoint(checkpoint_data_ptr ckpt,
                              std::chrono::time_point<std::chrono::steady_clock> clock_now,
                              _Callback && cb)
@@ -470,12 +548,11 @@ namespace raft {
       BOOST_ASSERT(last_checkpoint_term() == checkpoint_header_traits_type::last_log_entry_term(&ckpt->header()));
       BOOST_ASSERT(last_checkpoint_cluster_time() == checkpoint_header_traits_type::last_log_entry_cluster_time(&ckpt->header()));
 
-      protocol()->set_checkpoint(ckpt, clock_now);
+      last_checkpoint_state_ = last_checkpoint_state::TRUNCATING_LOG;
+      protocol()->set_checkpoint(ckpt, clock_now, [this, ckpt, cb = std::move(cb)](std::chrono::steady_clock::time_point clock_now) {
+                                                    this->commit_checkpoint(ckpt, clock_now, std::move(cb));
+                                                  });
 
-      store_.commit(clock_now, ckpt, [cb = std::move(cb)](std::chrono::time_point<std::chrono::steady_clock> clock_now) {
-                                       cb(clock_now);
-                                     });
-    
       return true;
     }
 
@@ -499,7 +576,9 @@ namespace raft {
         // be very bad!   In LogCabin, the corresponding condition is a PANIC.
         throw std::runtime_error("checkpoint_header_traits_type::log_entry_index_end(&header) < last_checkpoint_index_end()");
       }
-
+      
+      last_checkpoint_state_ = last_checkpoint_state::LOADING;
+      
       // Update server_checkpoint
       update_last_checkpoint(header);
 
@@ -507,13 +586,23 @@ namespace raft {
       BOOST_ASSERT(last_checkpoint_term() == checkpoint_header_traits_type::last_log_entry_term(&header));
       BOOST_ASSERT(last_checkpoint_cluster_time() == checkpoint_header_traits_type::last_log_entry_cluster_time(&header));
 
-      protocol()->set_checkpoint_header(header, clock_now);
+      protocol()->set_checkpoint_header(header, clock_now, [this, cb = std::move(cb)](std::chrono::steady_clock::time_point clock_now) {
+                                                             last_checkpoint_state_ = last_checkpoint_state::LOADED;
+                                                             this->apply_checkpoint_to_state_machine(clock_now, std::move(cb));
+                                                           });
 
+    }
+
+    template<typename _Callback>
+    void apply_checkpoint_to_state_machine(std::chrono::time_point<std::chrono::steady_clock> clock_now, _Callback && cb)
+    {
       // TODO: Make the state machine restore async
+      last_checkpoint_state_ = last_checkpoint_state::APPLYING;
       checkpoint_block_type block;
       state_machine_(block, false);
-      last_checkpoint()->next_block(clock_now, block, [this, cb = std::move(cb)](std::chrono::time_point<std::chrono::steady_clock> clock_now, checkpoint_block_type && block) {
-                                                                           this->on_next_checkpoint_block(clock_now, std::move(block), std::move(cb));
+      last_checkpoint()->next_block(clock_now, block, [this, cb = std::move(cb)](std::chrono::steady_clock::time_point clock_now,
+                                                                                 checkpoint_block_type && block) {
+                                                        this->on_next_checkpoint_block(clock_now, std::move(block), std::move(cb));
                                                       });
     }
 
@@ -537,10 +626,14 @@ namespace raft {
 	// message but perhaps better to let the old leader know things have moved on.
         // Note that we *should* have already abandoned the checkpoint if the term has advanced and that
         // *will* have sent a message back to the leader.
+        BOOST_LOG_TRIVIAL(info) << "Server(" << protocol()->my_cluster_id() << ") at term " << protocol()->current_term() <<
+          " checkpoint synced, committing to checkpoint store.";
         auto cont = [this, cb = std::move(cb)](std::chrono::time_point<std::chrono::steady_clock> clock_now) {
+                      this->last_checkpoint_state_ = last_checkpoint_state::COMMITTED;
                       this->internal_checkpoint_sync_load(clock_now, std::move(cb));
                     };
-	store_.commit(clock_now, current_checkpoint_->file_, std::move(cont));
+        this->last_checkpoint_state_ = last_checkpoint_state::COMMITTING;
+        store_.commit(clock_now, current_checkpoint_->file_, std::move(cont));
       } else {
         current_checkpoint_.reset();
         cb(clock_now);
@@ -549,8 +642,8 @@ namespace raft {
   };
 
   // A protocol instance encapsulates what a participant in the Raft consensus protocol knows about itself
-  template<typename _Communicator, typename _Checkpoint, typename _Messages>
-  class protocol : public server_checkpoint<_Messages, _Checkpoint, protocol<_Communicator, _Checkpoint, _Messages>>
+  template<typename _Communicator, typename _Checkpoint, typename _Log, typename _Messages>
+  class protocol : public server_checkpoint<_Messages, _Checkpoint, protocol<_Communicator, _Checkpoint, _Log, _Messages>>
   {
   public:
     // Communicator types
@@ -582,7 +675,7 @@ namespace raft {
     typedef typename messages_type::log_entry_type log_entry_type;
     typedef typename messages_type::log_entry_traits_type log_entry_traits_type;
     typedef typename messages_type::log_entry_traits_type::const_arg_type log_entry_const_arg_type;
-    typedef in_memory_log<log_entry_type, log_entry_traits_type> log_type;
+    typedef typename _Log::template apply<log_entry_type, log_entry_traits_type>::type log_type;
     typedef typename log_type::index_type log_index_type;
 
     // Message argument types and traits for looking at them.    We don't have concrete/value types
@@ -619,11 +712,6 @@ namespace raft {
     typedef raft::util::json<messages_type> json_type;
 
     enum state { LEADER, FOLLOWER, CANDIDATE };
-
-    static std::size_t INVALID_PEER_ID()
-    {
-      return std::numeric_limits<std::size_t>::max();
-    }
 
   private:
 
@@ -728,18 +816,73 @@ namespace raft {
       return configuration().has_quorum();
     }
 
+    // Continuations
+    struct set_checkpoint_truncate_prefix_continuation
+    {
+      checkpoint_data_ptr checkpoint;
+
+      set_checkpoint_truncate_prefix_continuation(checkpoint_data_ptr ckpt)
+        :
+        checkpoint(ckpt)
+      {
+      }
+    };
+
+    struct append_entry_truncate_suffix_continuation
+    {
+      append_entry_request_arg_type req;
+      std::size_t entry_begin;
+      std::size_t entry_end;
+      uint64_t entry_log_index;
+
+      append_entry_truncate_suffix_continuation(append_entry_request_arg_type && _req,
+                                                std::size_t _entry_begin,
+                                                std::size_t _entry_end,
+                                                uint64_t _entry_log_index)
+        :
+        req(std::move(_req)),
+        entry_begin(_entry_begin),
+        entry_end(_entry_end),
+        entry_log_index(_entry_log_index)
+      {
+      }
+    };
+
+    struct set_checkpoint_header_log_clear_continuation
+    {
+      const checkpoint_header_type & header;
+
+      set_checkpoint_header_log_clear_continuation(const checkpoint_header_type & _header)
+        :
+        header(_header)
+      {
+      }
+    };
+    
     // continuations depending on log sync events
     std::multimap<uint64_t, append_entry_continuation> append_entry_continuations_;
     // continuations depending on log header sync events
     std::vector<append_entry_request_arg_type> append_entry_header_sync_continuations_;
     std::deque<append_checkpoint_chunk_request_arg_type> append_checkpoint_chunk_request_header_sync_continuations_;
     std::vector<vote_response_continuation> vote_response_header_sync_continuations_;
+    // continuations depending on log prefix trunction
+    std::unique_ptr<set_checkpoint_truncate_prefix_continuation> set_checkpoint_truncate_prefix_continuation_;
+    // continuations depending on log suffix trunction
+    std::vector<append_entry_request_arg_type> append_entry_truncate_suffix_continuations_;
+    std::unique_ptr<append_entry_truncate_suffix_continuation> append_entry_truncate_suffix_continuation_;
+    // continuations depending on post-checkpoint log clear
+    std::unique_ptr<set_checkpoint_header_log_clear_continuation> set_checkpoint_header_log_clear_continuation_;
+    
     std::map<uint64_t, std::function<void(client_result_type)>> request_id_quorum_continuations_;
     std::map<uint64_t, std::vector<std::function<void(client_result_type)>>> state_machine_applied_continuations_;
     // This flag is essentially another log header sync continuation that indicates vote requests 
     // should be sent out after log header sync (which is the case when we transition to CANDIDATE
     // but not when we transition to FOLLOWER).
     bool send_vote_requests_;
+    // This flag functions a continuation that tells the protocol to send a NOOP entry after gaining
+    // leadership.   If the protocol gains leadership while a log suffix truncation is pending then
+    // the sending of that NOOP has to be deferred until after the truncate completes.
+    bool send_post_leadership_noop_;
 
 
     bool no_log_header_sync_continuations_exist() const {
@@ -780,17 +923,17 @@ namespace raft {
     }
 
     // Used by FOLLOWER and CANDIDATE to decide when to initiate a new election.
+    std::default_random_engine generator_;
     std::chrono::time_point<std::chrono::steady_clock> election_timeout_;
 
-    std::chrono::time_point<std::chrono::steady_clock> new_election_timeout(std::chrono::time_point<std::chrono::steady_clock> clock_now) const
+    std::chrono::steady_clock::time_point new_election_timeout(std::chrono::steady_clock::time_point clock_now)
     {
-      std::default_random_engine generator;
       std::uniform_int_distribution<std::chrono::milliseconds::rep> dist(election_timeout_min_.count(), 
-									 election_timeout_max_.count());
-      return clock_now + std::chrono::milliseconds(dist(generator));
+                                                                         election_timeout_max_.count());
+      return clock_now + std::chrono::milliseconds(dist(generator_));
     }
 
-    std::chrono::time_point<std::chrono::steady_clock> new_heartbeat_timeout(std::chrono::time_point<std::chrono::steady_clock> clock_now) const
+    std::chrono::steady_clock::time_point new_heartbeat_timeout(std::chrono::steady_clock::time_point clock_now)
     {
       return clock_now + std::chrono::milliseconds(election_timeout_min_.count()/2);
     }
@@ -951,6 +1094,8 @@ namespace raft {
       // Are we waiting for a response to a previous chunk?  If so and sent within the last second then
       // keep waiting for a response.
       if (p.checkpoint_->awaiting_ack_ && p.checkpoint_->last_block_sent_time_ + std::chrono::seconds(1) > clock_now) {
+        BOOST_LOG_TRIVIAL(info) << "Server(" << my_cluster_id() << ") at term " << current_term_ 
+                                << " peer " << peer_id << " still awaiting ack from previously sent checkpoint chunk.";
 	return;
       }
 
@@ -1006,6 +1151,49 @@ namespace raft {
 
       p.requires_heartbeat_ = new_heartbeat_timeout(clock_now);
     }
+
+    void process_committed_configurations(std::chrono::time_point<std::chrono::steady_clock> clock_now)
+    {
+      // TODO: Check use of >= vs. >
+      if (state_ == LEADER && committed_index_end_ > configuration().configuration_id()) {
+        if (!configuration().includes_self()) {
+          // We've committed a new configuration that doesn't include us anymore so give up
+          // leadership
+          if (can_become_follower_at_term(current_term_+1)) {
+            BOOST_ASSERT(!log_header_sync_required_);
+            BOOST_LOG_TRIVIAL(info) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
+              " is LEADER and committed log entry with configuration that does not include me.  Becoming FOLLOWER";
+            become_follower(current_term_+1, clock_now);
+            BOOST_ASSERT(log_header_sync_required_);
+            if (log_header_sync_required_) {
+              log_.sync_header([this] (std::chrono::steady_clock::time_point now) { this->on_log_header_sync(now); });
+            }
+            // TODO: Anything else to do here?  Do we need a continuation for the log header sync?
+            return;
+          } else {
+            // TODO:  What do I do here???  This should never happen because I was leader.
+            BOOST_ASSERT(false);
+          }
+        }
+
+        if (configuration().is_transitional()) {
+          if (!log_truncate_suffix_required()) {
+            // Log the new stable configuration and get rid of old servers
+            auto indices = log_.append(log_entry_traits_type::create_configuration(current_term_, cluster_clock_.advance(clock_now), configuration().get_stable_configuration()));
+            BOOST_LOG_TRIVIAL(info) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
+              " committed transitional configuration at index " << configuration().configuration_id() << 
+              ".  Logging new stable configuration at index " << indices.first;
+            // Should will move from TRANSITIONAL to STABLE
+            configuration_.add_logged_description(indices.first, log_.entry(indices.first), clock_now);
+            BOOST_ASSERT(configuration().is_stable());
+          } else {
+            BOOST_LOG_TRIVIAL(info) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
+              " committed transitional configuration at index " << configuration().configuration_id() << 
+              " but has outstanding log suffix truncating.  Deferrring logging new stable configuration.";
+          }
+        }
+      }
+    }
     
     // Based on log sync and/or append_entry_response try to advance the commit point.
     void try_to_commit(std::chrono::time_point<std::chrono::steady_clock> clock_now)
@@ -1048,40 +1236,8 @@ namespace raft {
       if (is_first_commit_of_term) {
         update_last_request_id_quorum();
       }
-      
-      // TODO: Check use of >= vs. >
-      if (state_ == LEADER && committed_index_end_ > configuration().configuration_id()) {
-	if (!configuration().includes_self()) {
-	  // We've committed a new configuration that doesn't include us anymore so give up
-	  // leadership
-	  if (can_become_follower_at_term(current_term_+1)) {
-    BOOST_ASSERT(!log_header_sync_required_);
-	    BOOST_LOG_TRIVIAL(info) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
-	      " is LEADER and committed log entry with configuration that does not include me.  Becoming FOLLOWER";
-	    become_follower(current_term_+1, clock_now);
-	    BOOST_ASSERT(log_header_sync_required_);
-	    if (log_header_sync_required_) {
-	      log_.sync_header();
-	    }
-	    // TODO: Anything else to do here?  Do we need a continuation for the log header sync?
-	    return;
-	  } else {
-	    // TODO:  What do I do here???  This should never happen because I was leader.
-	    BOOST_ASSERT(false);
-	  }
-	}
 
-	if (configuration().is_transitional()) {
-	  // Log the new stable configuration and get rid of old servers
-	  auto indices = log_.append(log_entry_traits_type::create_configuration(current_term_, cluster_clock_.advance(clock_now), configuration().get_stable_configuration()));
-	  BOOST_LOG_TRIVIAL(info) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
-	    " committed transitional configuration at index " << configuration().configuration_id() << 
-	    ".  Logging new stable configuration at index " << indices.first;
-	  // Should will move from TRANSITIONAL to STABLE
-	  configuration_.add_logged_description(indices.first, log_.entry(indices.first), clock_now);
-	  BOOST_ASSERT(configuration().is_stable());
-	}
-      }
+      process_committed_configurations(clock_now);
     }
 
     // Actually update the commit point and execute any necessary actions
@@ -1123,6 +1279,8 @@ namespace raft {
     // Append Entry processing
     void internal_append_entry_request(append_entry_request_arg_type && req, std::chrono::time_point<std::chrono::steady_clock> clock_now)
     {
+      // Should not be calling this if a log truncation is outstanding.
+      BOOST_ASSERT(!append_entry_truncate_suffix_continuation_);
       typedef append_entry_request_traits_type ae;
       auto req_leader_id = ae::leader_id(req);
       auto req_term_number = ae::term_number(req);
@@ -1146,7 +1304,7 @@ namespace raft {
 
       // May be the first append_entry_request for this term; that's when we learn
       // who the leader actually is.
-      if (leader_id_ == INVALID_PEER_ID()) {
+      if (leader_id_ == INVALID_PEER_ID) {
 	leader_id_ = req_leader_id;
       } else {
 	BOOST_ASSERT(leader_id_ == req_leader_id);
@@ -1221,45 +1379,158 @@ namespace raft {
       uint64_t entry_log_index = ae::log_index_begin(req);
       // Scan through entries in message to find where to start appending from
       for(; it!=entry_end; ++it, ++entry_log_index) {
-	// TODO: log_index_begin() isn't valid if log is empty, I think we need to check for that here
-	if (entry_log_index < log_index_begin()) {
-	  // This might happen if a leader sends us an entry we've already checkpointed
-	  continue;
-	}
-	if (log_index_end() > entry_log_index) {
-	  if (log_.term(entry_log_index) == log_entry_traits_type::term(&ae::get_entry(req, it))) {
-	    // We've already got this log entry, keep looking for something new.
-	    continue;
-	  }
-	  // We've got some uncommitted cruft in our log.  Truncate it and then start appending with
-	  // this entry.
-	  // At this point we know that the leader log differs from what we've got so get rid of things
-	  // from here to the end
-	  BOOST_LOG_TRIVIAL(info) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
-	    " truncating uncommitted log entries [" << entry_log_index <<
-	    "," << log_index_end() << ") starting at term " << log_.term(entry_log_index) <<
-	    ".  Committed portion of log is [0," << committed_index_end_ << ")";
-	  BOOST_ASSERT(committed_index_end_ <= entry_log_index);
-	  log_.truncate_suffix(entry_log_index);
-          if (synced_index_end_ > entry_log_index) {
-            synced_index_end_ = entry_log_index;
+        // TODO: log_index_begin() isn't valid if log is empty, I think we need to check for that here
+        if (entry_log_index < log_index_begin()) {
+          // This might happen if a leader sends us an entry we've already checkpointed
+          continue;
+        }
+        if (log_index_end() > entry_log_index) {
+          if (log_.term(entry_log_index) == log_entry_traits_type::term(&ae::get_entry(req, it))) {
+            // We've already got this log entry, keep looking for something new.
+            continue;
           }
-	  // If we are truncating a transitional configuration then we have learned that an attempt to set
-	  // configuration has failed.  We need to tell the client this and reset to the prior stable configuration.
-	  // TODO: Is this necessarily only going to be true where the config change originated?  E.g. couldn't I be a
-	  // FOLLOWER that go a transitional config that didn't get committed?
-	  if(configuration().is_transitional() && configuration().configuration_id() >= entry_log_index) {
-	    BOOST_ASSERT(config_change_client_ != nullptr);
-	    config_change_client_->on_configuration_response(messages_type::client_result_fail());
-	    config_change_client_ = nullptr;
-	  }
-	  configuration_.truncate_suffix(entry_log_index, clock_now);
-	  // TODO: Something with configurations.  Anything other than truncate the state in the manager?
-	  break;
-	} else {
-	  // A new entry; start appending from here.
-	  break;
-	}
+          // We've got some uncommitted cruft in our log.  Truncate it and then start appending with
+          // this entry.
+          // At this point we know that the leader log differs from what we've got so get rid of things
+          // from here to the end
+          BOOST_LOG_TRIVIAL(info) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
+            " truncating uncommitted log entries [" << entry_log_index <<
+            "," << log_index_end() << ") starting at term " << log_.term(entry_log_index) <<
+            ".  Committed portion of log is [0," << committed_index_end_ << ")";
+          BOOST_ASSERT(committed_index_end_ <= entry_log_index);
+          append_entry_truncate_suffix_continuation_ = std::make_unique<append_entry_truncate_suffix_continuation>(std::move(req),
+                                                                                                                   it,
+                                                                                                                   entry_end,
+                                                                                                                   entry_log_index);
+          log_.truncate_suffix(entry_log_index, [this] (std::chrono::time_point<std::chrono::steady_clock> now) { this->on_log_truncate_suffix(now); });
+          return;
+        } else {
+          // A new entry; start appending from here.
+          break;
+        }
+      }
+
+      append_entries_to_log(std::move(req), it, entry_end, entry_log_index, clock_now);
+    }
+
+    template<typename _Callback>
+    void on_log_truncate_prefix(std::chrono::steady_clock::time_point clock_now, _Callback && cb)
+    {
+      if (!!set_checkpoint_truncate_prefix_continuation_) {
+        auto tmp = std::move(set_checkpoint_truncate_prefix_continuation_);
+        auto checkpoint_index_end = checkpoint_header_traits_type::log_entry_index_end(&tmp->checkpoint->header());
+        auto last_term_in_checkpoint = checkpoint_header_traits_type::last_log_entry_term(&tmp->checkpoint->header());
+        auto last_cluster_time_in_checkpoint = checkpoint_header_traits_type::last_log_entry_cluster_time(&tmp->checkpoint->header());
+        configuration_.truncate_prefix(checkpoint_index_end, clock_now);
+
+        BOOST_LOG_TRIVIAL(info) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
+          " completed checkpoint at index " << checkpoint_index_end << ", term " <<
+          last_term_in_checkpoint << " and cluster time " << last_cluster_time_in_checkpoint <<
+          " current log entries [" << log_index_begin() << "," <<
+          log_index_end() << ")";
+      }
+      cb(clock_now);
+    }
+
+    void on_log_truncate_suffix(std::chrono::time_point<std::chrono::steady_clock> clock_now)
+    {
+      if (!!append_entry_truncate_suffix_continuation_) {
+        if(send_post_leadership_noop_) {
+          send_post_leadership_noop_ = false;
+          auto indices = log_.append(log_entry_traits_type::create_noop(current_term_, cluster_clock_.advance(clock_now)));
+          leader_read_only_commit_fence_ = indices.first;
+          send_append_entries(clock_now);
+        }
+        auto cont = std::move(append_entry_truncate_suffix_continuation_);
+        append_entry_truncate_suffix_continuation_.reset();
+        if (synced_index_end_ > cont->entry_log_index) {
+          synced_index_end_ = cont->entry_log_index;
+        }
+        // If we are truncating a transitional configuration then we have learned that an attempt to set
+        // configuration has failed.  We need to tell the client this and reset to the prior stable configuration.
+        // TODO: Is this necessarily only going to be true where the config change originated?  E.g. couldn't I be a
+        // FOLLOWER that go a transitional config that didn't get committed?
+        if(configuration().is_transitional() && configuration().configuration_id() >= cont->entry_log_index) {
+          BOOST_ASSERT(config_change_client_ != nullptr);
+          config_change_client_->on_configuration_response(messages_type::client_result_fail());
+          config_change_client_ = nullptr;
+        }
+        configuration_.truncate_suffix(cont->entry_log_index, clock_now);
+        append_entries_to_log(std::move(cont->req),
+                              cont->entry_begin,
+                              cont->entry_end,
+                              cont->entry_log_index,
+                              clock_now);
+      }
+      // Dispatch any append entries that were queued up waiting for the log suffix truncate to complete
+      auto tmp(std::move(append_entry_truncate_suffix_continuations_));
+      append_entry_truncate_suffix_continuations_.clear();
+      for(auto & req : tmp) {
+        on_append_entry_request(std::move(req), clock_now);
+      }
+
+      // If there are any header sync continuations those may need to be processed as well in case a
+      // header sync occurred while the suffix was being truncated
+      if (!log_header_sync_required_) {
+        for(auto & ae : append_entry_header_sync_continuations_) {
+          internal_append_entry_request(std::move(ae), clock_now);
+        }
+        append_entry_header_sync_continuations_.clear();
+      }
+
+      // The logging changing configurations could have been blocked by the truncate request
+      process_committed_configurations(clock_now);
+
+      // Lastly there might have been some periodic actions that were blocked by the truncate
+      // so proactively give the a chance to execute
+      on_timer(clock_now);
+    }
+    
+    void append_entries_to_log(append_entry_request_arg_type && req,
+                               std::size_t entry_begin,
+                               std::size_t entry_end,
+                               uint64_t entry_log_index,
+                               std::chrono::time_point<std::chrono::steady_clock> clock_now)
+    {
+      // Should not be calling this if a log truncation is outstanding.
+      BOOST_ASSERT(!append_entry_truncate_suffix_continuation_);
+      
+      typedef append_entry_request_traits_type ae;
+
+      if (ae::term_number(req) < current_term_) {
+        if(configuration().is_valid_peer(ae::leader_id(req))) {
+          // There is a leader out there that needs to know it's been left behind.
+          comm_.append_entry_response(ae::leader_id(req), get_peer_from_id(ae::leader_id(req)).address, 
+                                      my_cluster_id(),
+                                      current_term_,
+                                      ae::term_number(req),
+                                      ae::request_id(req),
+                                      log_index_end(),
+                                      log_index_end(),
+                                      false);
+        }
+        return;
+      }
+      
+      auto req_leader_id = ae::leader_id(req);
+      auto req_term_number = ae::term_number(req);
+      auto req_id = ae::request_id(req);
+      // Save the address of the leader as it may get deleted from the configuration
+      // but we need it to send a response to allow such a configuration change to commit.
+      // We are not guaranteed to know the address of the server at here though.   For example,
+      // we may be getting the configuration defining leader_id right now!
+      // There are other circumstances in which we won't ever know the address of the server in this method.
+      // For example, if a prior leader that got removed from the stable configuration sent the config
+      // to us multiple times we may thrown it's address away by the time we get the duplicate append entries.
+      // TODO: Should probably make the configuration store addresses as shared_ptr's to
+      // eliminate the memory allocation here.
+      std::string leader_address;
+      if (configuration().is_valid_peer(req_leader_id)) {
+        leader_address = get_peer_from_id(req_leader_id).address;
+      } else {
+        BOOST_LOG_TRIVIAL(trace) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
+          " got append_entries from leader_id " << req_leader_id << " not known in current configuration " <<
+          (nullptr != configuration().description() ? json_type::configuration_description(*configuration().description()) : "nullptr");
       }
 
       // Update committed id
@@ -1279,22 +1550,33 @@ namespace raft {
 
       // Append to the log as needed
       uint64_t entry_end_index = entry_log_index;
-      if (it != entry_end) {
-	BOOST_LOG_TRIVIAL(debug) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
-	  " appending log entries [" << entry_log_index <<
-	  "," << (entry_log_index + (entry_end-it)) << ") starting at term " << log_entry_traits_type::term(&ae::get_entry(req, it));
+      if (entry_begin != entry_end) {
+        BOOST_LOG_TRIVIAL(debug) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
+          " appending log entries [" << entry_log_index <<
+          "," << (entry_log_index + (entry_end-entry_begin)) << ") starting at term " << log_entry_traits_type::term(&ae::get_entry(req, entry_begin));
 
-	entry_end_index += (entry_end-it);
+        entry_end_index += (entry_end-entry_begin);
 	// This is a wee bit ugly, append each log entry in turn, the first N-1 with a NOOP deleter and the last
 	// that frees the append_entry_request message which holds all of the memory
 	uint64_t idx = entry_log_index;
-	for(std::size_t i=it; i<entry_end; ++i, ++idx) {
-	  // Make sure any configuration entries added are reflected in the configuration manager.
-	  if (log_entry_traits_type::is_configuration(&ae::get_entry(req, i))) {
-	    BOOST_LOG_TRIVIAL(info) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
-	      " received new configuration at index " << idx;
-	    configuration_.add_logged_description(idx, ae::get_entry(req, i), clock_now);
-	  }
+        for(std::size_t i=entry_begin; i<entry_end; ++i, ++idx) {
+          // Make sure any configuration entries added are reflected in the configuration manager.
+          if (log_entry_traits_type::is_configuration(&ae::get_entry(req, i))) {
+            BOOST_LOG_TRIVIAL(info) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
+              " received new configuration at index " << idx;
+            configuration_.add_logged_description(idx, ae::get_entry(req, i), clock_now);
+            // If we didn't know the address of the leader before, having just processed a new configuration
+            // check to see if we now know the address
+            if (leader_address.empty()) {
+              if (configuration().is_valid_peer(req_leader_id)) {
+                leader_address = get_peer_from_id(req_leader_id).address;
+              } else {
+                BOOST_LOG_TRIVIAL(trace) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
+                  " leader_id " << req_leader_id << " not in new configuration " <<
+                  (nullptr != configuration().description() ? json_type::configuration_description(*configuration().description()) : "nullptr");
+              }
+            }
+          }
 	  // Append to the log
 	  std::pair<log_index_type, log_index_type> range;
 	  if (i+1 < entry_end) {
@@ -1305,7 +1587,7 @@ namespace raft {
 	    raft::util::call_on_delete final_deleter([r = std::move(req)](){});
 	    range = log_.append(std::make_pair(entry, std::move(final_deleter)));
 	  }
-	  if (i == it) {
+          if (i == entry_begin) {
 	    BOOST_ASSERT(range.first == entry_log_index);
 	  }
 	}
@@ -1349,7 +1631,8 @@ namespace raft {
 	cont.index_end = entry_end_index;
 	cont.term = req_term_number;
 	cont.request_id = req_id;
-	append_entry_continuations_.insert(std::make_pair(cont.index_end, cont));
+        cont.leader_address = std::move(leader_address);
+        append_entry_continuations_.insert(std::make_pair(cont.index_end, std::move(cont)));
       } else {
 	// TODO: Can I respond to more than what was requested?  Possibly useful idea for pipelined append_entry_request
 	// requests in which we can sync the log once for multiple append_entries.
@@ -1377,7 +1660,11 @@ namespace raft {
             " request_id=" << req_id <<
             " index_begin=" << entry_log_index <<
             " index_end=" << synced_index_end_ <<
-            " success=true";
+            " success=true" <<
+            " configuration=" << (nullptr != configuration().description() ? json_type::configuration_description(*configuration().description()) : "nullptr") <<
+            " checkpoint=" << (nullptr != this->current_checkpoint_ ?
+                               json_type::checkpoint_header(this->current_checkpoint_->file_->header()) :
+                               "nullptr");
         }
       }
 
@@ -1420,7 +1707,7 @@ namespace raft {
 
       // May be the first message for this term; that's when we learn
       // who the leader actually is.
-      if (leader_id_ == INVALID_PEER_ID()) {
+      if (leader_id_ == INVALID_PEER_ID) {
 	leader_id_ = acc::leader_id(req);
       } else {
 	BOOST_ASSERT(leader_id_ == acc::leader_id(req));
@@ -1442,12 +1729,43 @@ namespace raft {
       this->write_checkpoint_chunk(clock_now, std::move(req), std::move(continuation));
     }
 
+    void truncate_configuration_and_set_checkpoint_header(std::chrono::time_point<std::chrono::steady_clock> clock_now)
+    {
+      BOOST_ASSERT(!!set_checkpoint_header_log_clear_continuation_);
+      const auto & header(set_checkpoint_header_log_clear_continuation_->header);
+      auto index_end = checkpoint_header_traits_type::log_entry_index_end(&header);
+      auto last_cluster_time = checkpoint_header_traits_type::last_log_entry_cluster_time(&header);
+      configuration_.truncate_prefix(index_end, clock_now);
+      configuration_.truncate_suffix(index_end, clock_now);
+
+      if (synced_index_end_ > index_end) {
+        synced_index_end_ = index_end;
+      }
+
+      // Log is emptied so cluster time needs to be reset to the cluster time of the
+      // checkpoint itself
+      cluster_clock_.set(last_cluster_time, clock_now);
+      
+      // TODO: What's up with the log sync'ing logic here????
+      // logcabin waits for the log to sync when FOLLOWER (but not when
+      // LEADER).  logcabin assumes that all log writes are synchronous in a FOLLOWER
+      // but I'm not sure I think that needs to be assumed (just that we sync the
+      // log before responding to LEADER about append_entries).
+
+      // TODO: Maybe this should happen before configuration truncation above?
+      configuration_.set_checkpoint(header, clock_now);
+      
+      set_checkpoint_header_log_clear_continuation_.reset();
+    }
+
     // This temporary transition to from private to public is a temporary expedient that
     // intends to make diffs for a major refactorization easier to read.   There will be a follow on
     // commit which is purely for moving code around.
   public:
+    template <typename _Callback>
     void set_checkpoint_header(const checkpoint_header_type & header,
-                               std::chrono::time_point<std::chrono::steady_clock> clock_now)
+                               std::chrono::time_point<std::chrono::steady_clock> clock_now,
+                               _Callback && cb)
     {
       auto index_end = checkpoint_header_traits_type::log_entry_index_end(&header);
       auto last_term = checkpoint_header_traits_type::last_log_entry_term(&header);
@@ -1484,28 +1802,16 @@ namespace raft {
       if (log_index_end() < index_end ||
 	  (log_index_begin() < index_end &&
 	   log_.term(index_end-1) != last_term)) {
+        set_checkpoint_header_log_clear_continuation_ = std::make_unique<set_checkpoint_header_log_clear_continuation>(header);
         // Now safe to truncate
-	log_.truncate_prefix(index_end);
-	log_.truncate_suffix(index_end);
-	configuration_.truncate_prefix(index_end, clock_now);
-	configuration_.truncate_suffix(index_end, clock_now);
-
-        if (synced_index_end_ > index_end) {
-          synced_index_end_ = index_end;
-        }
-
-        // Log is emptied so cluster time needs to be reset to the cluster time of the
-        // checkpoint itself
-        cluster_clock_.set(last_cluster_time, clock_now);
-      
-	// TODO: What's up with the log sync'ing logic here????
-	// logcabin waits for the log to sync when FOLLOWER (but not when
-	// LEADER).  logcabin assumes that all log writes are synchronous in a FOLLOWER
-	// but I'm not sure I think that needs to be assumed (just that we sync the
-	// log before responding to LEADER about append_entries).
+        log_.clear(index_end, [this, cb = std::move(cb)] (std::chrono::time_point<std::chrono::steady_clock> clock_now) {
+                                this->truncate_configuration_and_set_checkpoint_header(clock_now);
+                                cb(clock_now);
+                              });
+      } else {
+        configuration_.set_checkpoint(header, clock_now);
+        cb(clock_now);
       }
-      // TODO: Maybe this should happen before configuration truncation above?
-      configuration_.set_checkpoint(header, clock_now);
     }
 
   private:
@@ -1539,14 +1845,16 @@ namespace raft {
 	state_ = FOLLOWER;
 	current_term_ = term;
 	voted_for_ = nullptr;
+        // If previously leader and waiting for log suffix truncation to send noop, cancel
+        send_post_leadership_noop_ = false;
 	// We've updated current_term_ and voted_for_ ; must sync to disk before responding 
 	// Don't call log_.sync_header() here.  We've set the flag and the caller needs to request the sync
 	// before returning.
 	log_header_sync_required_ = true;
 	// ??? Do this now or after the sync completes ???
 	election_timeout_ = new_election_timeout(clock_now);
-	leader_id_ = INVALID_PEER_ID();
-	log_.update_header(current_term_, INVALID_PEER_ID());
+        leader_id_ = INVALID_PEER_ID;
+        log_.update_header(current_term_, INVALID_PEER_ID);
 
         // Notify listener of state change
         state_change_listener_(state_, current_term_);
@@ -1602,19 +1910,27 @@ namespace raft {
     void become_candidate(std::chrono::time_point<std::chrono::steady_clock> clock_now)
     {
       BOOST_ASSERT(state_ != LEADER);
-      if (!configuration().is_valid()) {
+      if (!configuration().is_valid() || !configuration().includes_self()) {
 	// No configuration yet, we just wait for one to arrive
+        BOOST_LOG_TRIVIAL(trace) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
+          " does not have configuration containing myself, cannot become CANDIDATE";    
 	election_timeout_ = new_election_timeout(clock_now);
 	return;
       }
     
       if (!log_header_sync_required_) {
+        auto new_timeout = new_election_timeout(clock_now);
 	BOOST_ASSERT(no_log_header_sync_continuations_exist());
 	BOOST_ASSERT(!send_vote_requests_);
 	BOOST_LOG_TRIVIAL(info) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
 	  " becoming CANDIDATE and starting election at term " << (current_term_+1) <<
-	  ".  Syncing log header.";
+          " with timeout in " <<
+          std::chrono::duration_cast<std::chrono::milliseconds>(new_timeout - clock_now).count() <<
+          " ms.  Syncing log header.";
 
+        // If previously leader and waiting for log suffix truncation to send noop, cancel
+        send_post_leadership_noop_ = false;
+        
 	// Cancel any in-progress checkpoint
 	this->abandon_checkpoint();
 
@@ -1635,13 +1951,14 @@ namespace raft {
 
 	current_term_ += 1;
 	state_ = CANDIDATE;
-	election_timeout_ = new_election_timeout(clock_now);
+
+        election_timeout_ = new_timeout;
 	voted_for_ = &self();
-        leader_id_ = INVALID_PEER_ID();
+        leader_id_ = INVALID_PEER_ID;
 	// Log and flush
 	log_header_sync_required_ = true;
 	log_.update_header(current_term_, voted_for_->peer_id);
-	log_.sync_header();
+        log_.sync_header([this] (std::chrono::steady_clock::time_point now) { this->on_log_header_sync(now); });
 	// Set flag so that vote requests get sent once the log header sync completes (this
 	// flag is basically a continuation).  TODO: Do we really need this flag or should this be
 	// based on checking that state_ == CANDIDATE after the log header sync is done (in on_log_header_sync)?
@@ -1730,10 +2047,13 @@ namespace raft {
       // read only queries simply by verifying we are still leader via some heartbeats (see Section 6.4 of Ongago's thesis
       // and reference the method protocol::async_linearizable_read_only_query_fence below).
       // We note the index of this entry, because we won't process read-only queries until this entry is committed.
-      auto indices = log_.append(log_entry_traits_type::create_noop(current_term_, cluster_clock_.advance(clock_now)));
-      leader_read_only_commit_fence_ = indices.first;
-      send_append_entries(clock_now);
-    
+      if (!log_truncate_suffix_required()) {
+        auto indices = log_.append(log_entry_traits_type::create_noop(current_term_, cluster_clock_.advance(clock_now)));
+        leader_read_only_commit_fence_ = indices.first;
+        send_append_entries(clock_now);
+      } else {
+        send_post_leadership_noop_ = true;
+      }
       // TODO: As an optimization cancel any outstanding vote_request since they are not needed
       // we've already got quorum
     }
@@ -1799,19 +2119,66 @@ namespace raft {
       }      
     }
     
+    // Update of log header (current_term_, voted_for_) synced to disk
+    void on_log_header_sync(std::chrono::time_point<std::chrono::steady_clock> clock_now)
+    {
+      if (!log_header_sync_required_) {
+        BOOST_LOG_TRIVIAL(warning) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
+            " received unexpected log header sync event.";
+        BOOST_ASSERT(log_header_sync_required_);
+      }
+      // TODO: I think we can only be FOLLOWER or CANDIDATE.  A LEADER never
+      // updates its log header (or maybe snapshots and config changes will make it do so).
+      // No, the log header is just voted_for and current_term and neither of those can change
+      // when we are LEADER.
+      BOOST_ASSERT(state_ == FOLLOWER || state_ == CANDIDATE);
+      log_header_sync_required_ = false;
+      for(auto & vr : vote_response_header_sync_continuations_) {
+        // TODO: I think the following is currently valid because I disallow advancing the term
+        // when a header sync has been requested.
+        // BOOST_ASSERT(current_term_ == vr.term_number);
+        // TODO: Is the assertion really true?
+        BOOST_ASSERT(configuration().is_valid_peer(vr.candidate_id));
+        comm_.vote_response(vr.candidate_id, get_peer_from_id(vr.candidate_id).address,
+                            my_cluster_id(),
+                            vr.term_number,
+                            vr.request_term_number,
+                            vr.request_id,
+                            vr.granted);
+      }
+      vote_response_header_sync_continuations_.clear();
+      // Kick off async application of checkpoint chunks
+      if (!append_checkpoint_chunk_request_header_sync_continuations_.empty()) {
+        auto continuation = [this](std::chrono::time_point<std::chrono::steady_clock> clock_now) {
+                              this->internal_apply_append_checkpoint_chunk_request_header_sync_continuations(clock_now);
+                            };
+        auto tmp = std::move(append_checkpoint_chunk_request_header_sync_continuations_.front());
+        append_checkpoint_chunk_request_header_sync_continuations_.pop_front();
+        internal_append_checkpoint_chunk_request(clock_now, std::move(tmp), std::move(continuation));
+      }
+      if (!log_truncate_suffix_required()) {
+        for(auto & ae : append_entry_header_sync_continuations_) {
+          internal_append_entry_request(std::move(ae), clock_now);
+        }
+        append_entry_header_sync_continuations_.clear();
+      }
+    
+      become_candidate_on_log_header_sync(clock_now);
+    }
+
   public:
     protocol(communicator_type & comm, log_type & l,
 	     checkpoint_data_store_type & store,
 	     configuration_manager_type & config_manager,
              std::chrono::time_point<std::chrono::steady_clock> now = std::chrono::steady_clock::now())
       :
-      server_checkpoint<_Messages, _Checkpoint, protocol<_Communicator, _Checkpoint, _Messages>>(store),
+      server_checkpoint<_Messages, _Checkpoint, protocol<_Communicator, _Checkpoint, _Log, _Messages>>(store),
       comm_(comm),
       config_change_client_(nullptr),
       state_(FOLLOWER),
       election_timeout_max_(300),
       election_timeout_min_(150),
-      leader_id_(INVALID_PEER_ID()),
+      leader_id_(INVALID_PEER_ID),
       current_term_(0),
       voted_for_(nullptr),
       log_(l),
@@ -1823,7 +2190,9 @@ namespace raft {
       request_id_(0),
       leader_read_only_commit_fence_(std::numeric_limits<uint64_t>::max()),
       configuration_(config_manager),
-      send_vote_requests_(false)
+      send_vote_requests_(false),
+      send_post_leadership_noop_(false),
+      generator_(std::size_t(this))
     {
       election_timeout_ = new_election_timeout(now);      
 
@@ -1845,29 +2214,18 @@ namespace raft {
     template<typename _Callback>
     void start(std::chrono::time_point<std::chrono::steady_clock> now, _Callback && cb)
     {
-      // TODO: Read the log if non-empty and apply configuration entries as necessary
-      // TODO: This should be async.
-      for(auto idx = log_.index_begin(); idx < log_.index_end(); ++idx) {
-	const log_entry_type & e(log_.entry(idx));
-	if (log_entry_traits_type::is_configuration(&e)) {
-	  BOOST_LOG_TRIVIAL(info) << "Server(" << my_cluster_id() << ") loading configuration " <<
-            json_type::log_entry(e);
-	  configuration_.add_logged_description(idx, e, now);
-	}
-      }
-
-      // TODO: Must this voted for peer id be in the configurations in the log or might
-      // it only be in the configuration of the checkpoint (i.e. do we have to load the checkpoint
-      // before setting voted_for_).
-      // NOTE: We set voted_for_ and current_term_ from the log header so we do not
-      // sync!  This is the only place in which this should set them without a sync.
-      if (INVALID_PEER_ID() != log_.voted_for()) {
-	voted_for_ = &configuration().peer_from_id(log_.voted_for());
-      }
-      current_term_ = log_.current_term();	
-
-      // Read any checkpoint
-      this->load_checkpoint(now, [cb = std::move(cb)](std::chrono::time_point<std::chrono::steady_clock> now) { cb(now); });
+      // Read any checkpoint then resume start sequence
+      this->load_checkpoint(now, [this, cb = std::move(cb)](std::chrono::time_point<std::chrono::steady_clock> now) {
+        // Have to load the checkpoint before we set voted_for_ because the required configuration may
+        // be in the checkpoint and not the log.
+        // NOTE: We set voted_for_ and current_term_ from the log header so we do not
+        // sync!  This is the only place in which this should set them without a sync.
+        if (INVALID_PEER_ID != this->log_.voted_for()) {
+          this->voted_for_ = &this->configuration().peer_from_id(this->log_.voted_for());
+        }
+        this->current_term_ = this->log_.current_term();
+        cb(now);
+      });
     }
 
     std::size_t my_cluster_id() const
@@ -1901,7 +2259,7 @@ namespace raft {
       case FOLLOWER:
 	if (election_timeout_ < clock_now) {
 	  BOOST_LOG_TRIVIAL(info) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
-	    " FOLLOWER lost contact with leader.";
+            " FOLLOWER lost contact with leader, becoming CANDIDATE.";
 	  become_candidate(clock_now);
 	}
 	break;
@@ -1928,7 +2286,10 @@ namespace raft {
 	      BOOST_LOG_TRIVIAL(debug) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
 		" has servers in new configuration not yet caught up but all making progress.";
 	    }
-	  } else {
+          } else if (log_truncate_suffix_required()) {
+	    BOOST_LOG_TRIVIAL(info) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
+              " new servers in configuration are caugut up but log suffix truncate is pending.   Delaying transitional configuration until truncate completes.";
+          } else {
 	    // Append a transitional configuration entry to the log
 	    // and wait for it to commit before moving to stable.
 	    auto indices = log_.append(log_entry_traits_type::create_configuration(current_term_, cluster_clock_.advance(clock_now), configuration().get_transitional_configuration()));
@@ -1958,7 +2319,7 @@ namespace raft {
       case FOLLOWER:
       case CANDIDATE:
 	{
-          BOOST_LOG_TRIVIAL(info) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
+          BOOST_LOG_TRIVIAL(debug) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
             " received command while not leader";
 	  // Not leader don't bother.
 	  return { messages_type::client_result_not_leader(), leader_id_, current_term_ };
@@ -1967,17 +2328,24 @@ namespace raft {
 	{
 	  // Create a log entry and try to replicate it
 	  // Append to the in memory log then we have to wait for
-	  // the new log entry to be replicated to a majority (TODO: to disk?)/committed before
+          // the new log entry to be replicated to a majority/committed before
 	  // returning to the client
-	  // auto indices = log_.append_command(current_term_, req.get_command_data());
-	  auto indices = log_.append(log_entry_traits_type::create_command(current_term_, cluster_clock_.advance(clock_now), std::move(req)));
-	  // TODO: Do we want to let the log know that we'd like a flush?
-	  // TODO: What triggers the sending of append_entries to peers?  Currently it is a timer
-	  // but that limits the minimum latency of replication.  Is that a problem?  I suppose we
-	  // could just call append_entries or on_timer here.
-          BOOST_LOG_TRIVIAL(debug) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
-            " received command, replicating log entry at index " << (indices.second-1);
-	  return { messages_type::client_result_success(), indices.second-1, current_term_ };
+          if (!log_truncate_suffix_required()) {
+            auto indices = log_.append(log_entry_traits_type::create_command(current_term_, cluster_clock_.advance(clock_now), std::move(req)));
+            // TODO: Do we want to let the log know that we'd like a flush?
+            // TODO: What triggers the sending of append_entries to peers?  Currently it is a timer
+            // but that limits the minimum latency of replication.  Is that a problem?  I suppose we
+            // could just call append_entries or on_timer here.
+            BOOST_LOG_TRIVIAL(trace) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
+              " received command, replicating log entry at index " << (indices.second-1);
+            return { messages_type::client_result_success(), indices.second-1, current_term_ };
+          } else {
+            // We are waiting for the log suffix to be truncated, instead of queuing the request just ask the
+            // client to retry.
+            BOOST_LOG_TRIVIAL(info) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
+              " received command while waiting for log suffix truncation : returning RETRY";
+            return { messages_type::client_result_retry(), leader_id_, current_term_ };
+          }
 	}
       }
       return { messages_type::client_result_not_leader(), leader_id_, current_term_ };
@@ -2017,6 +2385,8 @@ namespace raft {
     
     void on_vote_request(vote_request_arg_type && req, std::chrono::time_point<std::chrono::steady_clock> clock_now)
     {
+      BOOST_LOG_TRIVIAL(trace) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
+        " received vote_request " << json_type::vote_request(req);
       typedef vote_request_traits_type rv;
       if(!configuration().is_valid_peer(rv::candidate_id(req))) {
         BOOST_LOG_TRIVIAL(error) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
@@ -2113,13 +2483,18 @@ namespace raft {
 	log_.update_header(current_term_, rv::candidate_id(req));
 	// Must sync log header here because we can't have a crash make us vote twice; the
 	// sync call is done below.
+      } else if (voted_for_ != &peer_from_id(rv::candidate_id(req))) {
+        BOOST_LOG_TRIVIAL(info) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
+          " not voting for " << rv::candidate_id(req) << " at to become LEADER at term " << rv::term_number(req) <<
+          " candidate_log_more_complete_than_mine = " << candidate_log_more_complete_than_mine <<
+          " voted_for_ = " << (nullptr != voted_for_ ? voted_for_->peer_id : -1);
       }
 
       if (log_header_sync_required_) {
 	if (!header_sync_already_outstanding) {
 	  BOOST_LOG_TRIVIAL(debug) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
 	    " syncing header due to vote request from " << rv::candidate_id(req) << " at term " << rv::term_number(req);
-	  log_.sync_header();
+          log_.sync_header([this] (std::chrono::steady_clock::time_point now) { this->on_log_header_sync(now); });
 	}
 	vote_response_continuation msg;
 	msg.candidate_id = rv::candidate_id(req);
@@ -2146,6 +2521,8 @@ namespace raft {
     void on_vote_response(vote_response_arg_type && resp,
                           std::chrono::time_point<std::chrono::steady_clock> now)
     {
+      BOOST_LOG_TRIVIAL(trace) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
+        " received vote_response " << json_type::vote_response(resp);
       typedef vote_response_traits_type vr;
       if(!configuration().is_valid_peer(vr::peer_id(resp))) {
         BOOST_LOG_TRIVIAL(info) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
@@ -2167,7 +2544,7 @@ namespace raft {
 	      if (log_header_sync_required_) {
 		BOOST_LOG_TRIVIAL(debug) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
 		  " syncing header due to vote response from " << vr::peer_id(resp) << " at term " << vr::term_number(resp);
-		log_.sync_header();
+                log_.sync_header([this] (std::chrono::steady_clock::time_point now) { this->on_log_header_sync(now); });
 	      }
 	    } else {
 	      BOOST_LOG_TRIVIAL(warning) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
@@ -2258,12 +2635,21 @@ namespace raft {
 	  " log_index_begin " << ae::log_index_begin(req);
 	append_entry_header_sync_continuations_.push_back(std::move(req));
         if (!header_sync_already_outstanding) {
-          log_.sync_header();
+          log_.sync_header([this] (std::chrono::steady_clock::time_point now) { this->on_log_header_sync(now); });
         } else {
           // become_follower didn't update election timeout
           election_timeout_ = new_election_timeout(clock_now);
           BOOST_ASSERT(current_log_header_term == log_.current_term() && current_log_header_voted_for == log_.voted_for());
         }
+      } else if (log_truncate_suffix_required()) {
+        // If log is being truncated, just queue this up
+        BOOST_LOG_TRIVIAL(info) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
+          " waiting for log suffix truncation.  Queuing append_entry_request message from leader " <<
+          ae::leader_id(req) << " previous_log_term " << ae::previous_log_term(req) <<
+          " log_index_begin " << ae::log_index_begin(req);
+        election_timeout_ = new_election_timeout(clock_now);
+        append_entry_truncate_suffix_continuations_.push_back(std::move(req));
+        return;
       } else {
 	election_timeout_ = new_election_timeout(clock_now);
 	internal_append_entry_request(std::move(req), clock_now);
@@ -2300,7 +2686,7 @@ namespace raft {
           // about what happens if a configuration change is in progress.
           BOOST_ASSERT(log_header_sync_required_);
 	  if (log_header_sync_required_) {
-	    log_.sync_header();
+            log_.sync_header([this] (std::chrono::steady_clock::time_point now) { this->on_log_header_sync(now); });
 	  }
 	} else {
 	  // This may be impossible because if we are waiting for a log header flush
@@ -2389,7 +2775,7 @@ namespace raft {
     }
     void on_append_checkpoint_chunk_request(append_checkpoint_chunk_request_arg_type && req, std::chrono::time_point<std::chrono::steady_clock> clock_now)
     {
-      BOOST_LOG_TRIVIAL(trace) << "Server(" << my_cluster_id() << ") at term " << current_term_ << " " << json_type::append_checkpoint_chunk_request(req);
+      BOOST_LOG_TRIVIAL(trace) << "Server(" << my_cluster_id() << ") at term " << current_term_ << "received checkpoint chunk request " << json_type::append_checkpoint_chunk_request(req);
       typedef append_checkpoint_chunk_request_traits_type acc;
       if (acc::term_number(req) < current_term_) {
         if(configuration().is_valid_peer(acc::leader_id(req))) {
@@ -2433,7 +2819,7 @@ namespace raft {
 	  acc::recipient_id(req) << " checkpoint_begin " << acc::checkpoint_begin(req) <<
 	  " checkpoint_end " << acc::checkpoint_end(req);
         if (!header_sync_already_outstanding) {
-          log_.sync_header();
+          log_.sync_header([this] (std::chrono::steady_clock::time_point now) { this->on_log_header_sync(now); });
         }
 	append_checkpoint_chunk_request_header_sync_continuations_.push_back(std::move(req));
       } else {
@@ -2472,7 +2858,7 @@ namespace raft {
 	  become_follower(acc::term_number(resp), clock_now);
 	  BOOST_ASSERT(log_header_sync_required_);
 	  if (log_header_sync_required_) {
-	    log_.sync_header();
+            log_.sync_header([this] (std::chrono::steady_clock::time_point now) { this->on_log_header_sync(now); });
 	  }
 	  // TODO: What to do here.  We should no longer bother sending the rest of the checkpoint, that much
 	  // is clear.
@@ -2527,6 +2913,8 @@ namespace raft {
     
     void on_log_sync(uint64_t index, std::chrono::time_point<std::chrono::steady_clock> clock_now)
     {
+      // Note that synced_index_end_ can go backwards if our log contained invalid entries that
+      // were detected by a subsequent append entries message 
       synced_index_end_ = index;
       BOOST_LOG_TRIVIAL(debug) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
 	" log synced to " << synced_index_end_ <<
@@ -2543,23 +2931,28 @@ namespace raft {
 	if (it != e) {
 	  for(; it != e; ++it) {
 	    BOOST_ASSERT(it->second.index_end <= synced_index_end_);
-            BOOST_LOG_TRIVIAL(debug) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
-              " sending append_entry response:  request_term_number=" << it->second.term <<
-              " index_begin=" << it->second.index_begin <<
-              " index_end=" << it->second.index_end <<
-              " success=" << (it->second.term == current_term_ ? "true" : "false");
-            // TODO: Is the assertion really true?
-            BOOST_ASSERT(configuration().is_valid_peer(it->second.leader_id));
-	    // TODO: Can I respond to more than what was requested?  Possibly useful idea for pipelined append_entry_request
-	    // requests in which we can sync the log once for multiple append_entries.
-	    comm_.append_entry_response(it->second.leader_id, get_peer_from_id(it->second.leader_id).address,
-					my_cluster_id(),
-					current_term_,
-					it->second.term,
-                                        it->second.request_id,
-					it->second.index_begin,
-					it->second.index_end,
-					it->second.term == current_term_);
+            if(configuration().is_valid_peer(it->second.leader_id) || !it->second.leader_address.empty()) {
+              BOOST_LOG_TRIVIAL(debug) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
+                " sending append_entry response:  request_term_number=" << it->second.term <<
+                " index_begin=" << it->second.index_begin <<
+                " index_end=" << it->second.index_end <<
+                " success=" << (it->second.term == current_term_ ? "true" : "false");
+              // TODO: Can I respond to more than what was requested?  Possibly useful idea for pipelined append_entry_request
+              // requests in which we can sync the log once for multiple append_entries.
+              comm_.append_entry_response(it->second.leader_id,
+                                          !it->second.leader_address.empty() ? it->second.leader_address : get_peer_from_id(it->second.leader_id).address,
+                                          my_cluster_id(),
+                                          current_term_,
+                                          it->second.term,
+                                          it->second.request_id,
+                                          it->second.index_begin,
+                                          it->second.index_end,
+                                          it->second.term == current_term_);
+            } else {
+              BOOST_LOG_TRIVIAL(debug) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
+                " not sending append_entry response to now unknown leader id " << it->second.leader_id <<
+                " possible a duplicate append entries message";
+            }
 	  }
 	  append_entry_continuations_.erase(append_entry_continuations_.begin(), e);
 	} else {
@@ -2568,56 +2961,6 @@ namespace raft {
 	    " but no append_entries successfully synced";
 	}
       }
-    }
-
-    // Update of log header (current_term_, voted_for_) synced to disk
-    void on_log_header_sync()
-    {
-      on_log_header_sync(std::chrono::steady_clock::now());
-    }
-
-    void on_log_header_sync(std::chrono::time_point<std::chrono::steady_clock> clock_now)
-    {
-      if (!log_header_sync_required_) {
-	BOOST_LOG_TRIVIAL(warning) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
-	    " received unexpected log header sync event.";
-	BOOST_ASSERT(log_header_sync_required_);
-      }
-      // TODO: I think we can only be FOLLOWER or CANDIDATE.  A LEADER never
-      // updates its log header (or maybe snapshots and config changes will make it do so).
-      // No, the log header is just voted_for and current_term and neither of those can change
-      // when we are LEADER.
-      BOOST_ASSERT(state_ == FOLLOWER || state_ == CANDIDATE);
-      log_header_sync_required_ = false;
-      for(auto & vr : vote_response_header_sync_continuations_) {
-	// TODO: I think the following is currently valid because I disallow advancing the term
-	// when a header sync has been requested.
-	// BOOST_ASSERT(current_term_ == vr.term_number);
-        // TODO: Is the assertion really true?
-        BOOST_ASSERT(configuration().is_valid_peer(vr.candidate_id));
-	comm_.vote_response(vr.candidate_id, get_peer_from_id(vr.candidate_id).address,
-			    my_cluster_id(),
-			    vr.term_number,
-			    vr.request_term_number,
-                            vr.request_id,
-			    vr.granted);
-      }
-      vote_response_header_sync_continuations_.clear();
-      // Kick off async application of checkpoint chunks
-      if (!append_checkpoint_chunk_request_header_sync_continuations_.empty()) {
-        auto continuation = [this](std::chrono::time_point<std::chrono::steady_clock> clock_now) {
-                              this->internal_apply_append_checkpoint_chunk_request_header_sync_continuations(clock_now);
-                            };
-        auto tmp = std::move(append_checkpoint_chunk_request_header_sync_continuations_.front());
-        append_checkpoint_chunk_request_header_sync_continuations_.pop_front();
-        internal_append_checkpoint_chunk_request(clock_now, std::move(tmp), std::move(continuation));
-      }
-      for(auto & ae : append_entry_header_sync_continuations_) {
-	internal_append_entry_request(std::move(ae), clock_now);
-      }
-      append_entry_header_sync_continuations_.clear();
-    
-      become_candidate_on_log_header_sync(clock_now);
     }
 
     // Checkpoint stuff
@@ -2700,26 +3043,28 @@ namespace raft {
       return true;
     }
 
-    void set_checkpoint(checkpoint_data_ptr ckpt, std::chrono::time_point<std::chrono::steady_clock> clock_now)
+    template<typename _Callback>
+    void set_checkpoint(checkpoint_data_ptr ckpt, std::chrono::time_point<std::chrono::steady_clock> clock_now, _Callback && cb)
     {
       auto checkpoint_index_end = checkpoint_header_traits_type::log_entry_index_end(&ckpt->header());
       auto last_term_in_checkpoint = checkpoint_header_traits_type::last_log_entry_term(&ckpt->header());
       auto last_cluster_time_in_checkpoint = checkpoint_header_traits_type::last_log_entry_cluster_time(&ckpt->header());
       configuration_.set_checkpoint(ckpt->header(), clock_now);
  
+      BOOST_LOG_TRIVIAL(info) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
+        " set checkpoint at index " << checkpoint_index_end << ", term " <<
+	last_term_in_checkpoint << " and cluster time " << last_cluster_time_in_checkpoint <<
+        " current log entries [" << log_index_begin() << "," <<
+        log_index_end() << ") truncating log prefix to [" << checkpoint_index_end << "," <<
+	log_index_end() << ")";
       // Discard log entries
       // TODO: Understand the log sync'ing implications here
       // TODO: Also make sure that all of these entries have completed being applied
       // to state machine.
-      log_.truncate_prefix(checkpoint_index_end);
-      configuration_.truncate_prefix(checkpoint_index_end, clock_now);
-
-      BOOST_LOG_TRIVIAL(info) << "Server(" << my_cluster_id() << ") at term " << current_term_ <<
-	" completed checkpoint at index " << checkpoint_index_end << ", term " <<
-	last_term_in_checkpoint << " and cluster time " << last_cluster_time_in_checkpoint <<
-        " current log entries [" << log_index_begin() << "," <<
-	log_index_end() << ")";
-
+      set_checkpoint_truncate_prefix_continuation_ = std::make_unique<set_checkpoint_truncate_prefix_continuation>(ckpt);
+      log_.truncate_prefix(checkpoint_index_end, [this, cb = std::move(cb)](std::chrono::steady_clock::time_point clock_now) {
+                                                   this->on_log_truncate_prefix(clock_now, std::move(cb));
+                                                 });
     }
 
     void send_append_checkpoint_chunk_response(const append_checkpoint_chunk_response_continuation & resp)
@@ -2833,6 +3178,15 @@ namespace raft {
     }
     bool log_header_sync_required() const {
       return log_header_sync_required_;
+    }
+    bool log_truncate_prefix_required() const {
+      return !!set_checkpoint_truncate_prefix_continuation_;
+    }
+    bool log_truncate_suffix_required() const {
+      return !!append_entry_truncate_suffix_continuation_;
+    }
+    bool set_checkpoint_header_log_clear_required() const {
+      return !!set_checkpoint_header_log_clear_continuation_;
     }
     uint64_t cluster_time() const {
       return cluster_clock_.cluster_time();

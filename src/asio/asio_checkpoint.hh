@@ -8,11 +8,13 @@
 #include <boost/asio.hpp>
 #include <boost/assert.hpp>
 #include <boost/filesystem.hpp>
+#include <boost/filesystem/fstream.hpp>
 #include <boost/log/trivial.hpp>
 #include <boost/uuid/uuid.hpp>
 #include <boost/uuid/uuid_generators.hpp>
 
 #include "asio/file_base.hh"
+#include "slice.hh"
 #include "util/call_on_delete.hh"
 #include "util/json.hh"
 
@@ -152,7 +154,12 @@ namespace raft {
 
       boost::filesystem::path header_filename() const
       {
-        return directory() / "checkpoint_header.bin";
+        return header_filename(directory());
+      }
+
+      static boost::filesystem::path header_filename(const boost::filesystem::path & dir)
+      {
+        return dir / "checkpoint_header.bin";
       }
 
       const boost::filesystem::path & directory() const
@@ -346,6 +353,24 @@ namespace raft {
         service_(ios),
         checkpoint_directory_(checkpoint_directory)
       {
+        auto current = checkpoint_directory_ / "current";
+        auto header = checkpoint_data_type::header_filename(current);
+        auto data = checkpoint_data_type::filename(current);
+        if (boost::filesystem::exists(current) && boost::filesystem::exists(header) &&
+            boost::filesystem::exists(data)) {
+          auto header_sz = boost::filesystem::file_size(header);
+          auto header_buf = new uint8_t [header_sz];
+          
+          boost::filesystem::ifstream header_stream(header);
+          header_stream.read(reinterpret_cast<char *>(header_buf), header_sz);
+          auto deserialized = serialization_type::deserialize_checkpoint_header(std::make_pair(raft::slice(header_buf, header_sz),
+                                                                                               raft::util::call_on_delete([header_buf] () { delete [] header_buf; })));
+          auto data_fd = ::open(data.c_str(), O_RDONLY);
+          BOOST_LOG_TRIVIAL(info) << "[raft::asio::checkpoint_data_store::checkpoint_data_store] Creating checkpoint with header "
+                                  << json_type::checkpoint_header(*deserialized.first) 
+                                  << " and checkpoint data file " << data;          
+          last_checkpoint_.reset(new checkpoint_data_type(deserialized.first, std::move(deserialized.second), block_size_, service_, service_.create(data_fd), std::move(current)));
+        }
       }
       std::size_t block_size() const
       {
@@ -361,9 +386,9 @@ namespace raft {
         auto tmp = checkpoint_data_file(nm);
         if (!!tmp) {
           checkpoint_data_ptr ckpt(new checkpoint_data_type(header, std::move(deleter), block_size_, service_, std::move(tmp), std::move(nm)));
-          BOOST_LOG_TRIVIAL(trace) << "[raft::asio::checkpoint_data_store::create] Creating checkpoint with header "
-                                   << json_type::checkpoint_header(*header) 
-                                   << " and checkpoint data file " << ckpt->filename();
+          BOOST_LOG_TRIVIAL(info) << "[raft::asio::checkpoint_data_store::create] Creating checkpoint with header "
+                                  << json_type::checkpoint_header(*header) 
+                                  << " and checkpoint data file " << ckpt->filename();
           return ckpt;
         } else {
           return checkpoint_data_ptr();
@@ -375,9 +400,9 @@ namespace raft {
         auto tmp = checkpoint_data_file(nm);
         if (!!tmp) {
           checkpoint_data_ptr ckpt(new checkpoint_data_type(header.first, std::move(header.second), block_size_, service_, std::move(tmp), std::move(nm)));
-          BOOST_LOG_TRIVIAL(trace) << "[raft::asio::checkpoint_data_store::create] Creating checkpoint with header "
-                                   << json_type::checkpoint_header(*header.first) 
-                                   << " and checkpoint data file " << ckpt->filename();
+          BOOST_LOG_TRIVIAL(info) << "[raft::asio::checkpoint_data_store::create] Creating checkpoint with header "
+                                  << json_type::checkpoint_header(*header.first) 
+                                  << " and checkpoint data file " << ckpt->filename();
           return ckpt;
         } else {
           return checkpoint_data_ptr();
@@ -408,14 +433,14 @@ namespace raft {
       {
         auto header = serialization_type::serialize_checkpoint_header(f->header());
         header_file_ = checkpoint_file(f->header_filename());
-        BOOST_LOG_TRIVIAL(trace) << "[raft::asio::checkpoint_data_store::commit] Writing checkpoint header "
-                                 << json_type::checkpoint_header(f->header()) << " of size " << header.first.size()
-                                 << " to checkpoint header file " << f->header_filename();
+        BOOST_LOG_TRIVIAL(info) << "[raft::asio::checkpoint_data_store::commit] Writing checkpoint header "
+                                << json_type::checkpoint_header(f->header()) << " of size " << header.first.size()
+                                << " to checkpoint header file " << f->header_filename();
         service_.async_write(header_file_, boost::asio::buffer(header.first.data(), header.first.size()),
                              [this, f, cb=std::move(cb), deleter = std::move(header.second)](boost::system::error_code ec, std::size_t bytes_transferred) mutable {
-                               BOOST_LOG_TRIVIAL(trace) << "[raft::asio::checkpoint_data_store::commit] Wrote " << bytes_transferred << " bytes to checkpoint header file.  Syncing.";
+                               BOOST_LOG_TRIVIAL(info) << "[raft::asio::checkpoint_data_store::commit] Wrote " << bytes_transferred << " bytes to checkpoint header file.  Syncing.";
                                this->service_.async_sync(this->header_file_, [this, f, cb=std::move(cb)](boost::system::error_code ec) mutable {
-                                   BOOST_LOG_TRIVIAL(trace) << "[raft::asio::checkpoint_data_store::commit] Synced checkpoint header file to disk";
+                                   BOOST_LOG_TRIVIAL(info) << "[raft::asio::checkpoint_data_store::commit] Synced checkpoint header file to disk";
                                    this->internal_rename_checkpoint(std::chrono::steady_clock::now(),
                                                                     f,
                                                                     std::move(cb));

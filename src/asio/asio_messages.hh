@@ -6,6 +6,7 @@
 #include "boost/endian/arithmetic.hpp"
 #include "boost/tti/has_static_member_function.hpp"
 #include "slice.hh"
+#include "log/header_store.hh"
 #include "util/call_on_delete.hh"
 
 namespace raft {
@@ -21,11 +22,7 @@ namespace raft {
       boost::endian::little_uint16_t operation;
     };
 
-    struct log_header
-    {
-      boost::endian::little_uint64_t current_term;
-      boost::endian::little_uint64_t voted_for;	  
-    };
+    using log_header = raft::log::header;
 
     template<typename _Messages, typename _Serialization>
     struct serialization
@@ -48,6 +45,7 @@ namespace raft {
       typedef typename _Messages::close_session_response_traits_type::arg_type close_session_response_arg_type;
       typedef typename _Messages::linearizable_command_request_traits_type::arg_type linearizable_command_request_arg_type;
       typedef typename _Messages::log_entry_type log_entry_type;
+      typedef typename _Messages::log_entry_traits_type::const_arg_type log_entry_const_arg_type;
       typedef _Serialization serialization_type;
 
       BOOST_TTI_HAS_STATIC_MEMBER_FUNCTION(classify);
@@ -472,6 +470,12 @@ namespace raft {
       {
 	auto inner = serialization_type::serialize(entry);
 	return std::make_pair(boost::asio::buffer(inner.first.data(), inner.first.size()), std::move(inner.second));
+      }
+	
+      static std::pair<log_entry_const_arg_type, raft::util::call_on_delete> deserialize_log_entry(boost::asio::const_buffer & b, raft::util::call_on_delete && deleter)
+      {
+        raft::slice s(reinterpret_cast<const uint8_t *>(b.data()), b.size());
+        return serialization_type::deserialize_log_entry(std::make_pair(std::move(s), std::move(deleter)));
       }
 	
       static vote_request_arg_type deserialize_vote_request(boost::asio::const_buffer & b, raft::util::call_on_delete && deleter)

@@ -92,7 +92,6 @@ struct RaftProtocolOperationTestFixture
     std::map<client_endpoint_type, std::pair<close_session_request_arg_type, std::chrono::time_point<std::chrono::steady_clock>>> close_session_request_messages;
     std::map<client_endpoint_type, std::pair<linearizable_command_request_arg_type, std::chrono::time_point<std::chrono::steady_clock>>> linearizable_command_request_messages;
     std::map<uint64_t, std::chrono::time_point<std::chrono::steady_clock>> log_sync_messages;
-    std::set<std::chrono::time_point<std::chrono::steady_clock>> log_header_sync_messages;
 
     void on_vote_request(vote_request_arg_type && msg)
     {
@@ -140,10 +139,6 @@ struct RaftProtocolOperationTestFixture
     {
       log_sync_messages[index] = clock_now;
     }
-    void on_log_header_sync(std::chrono::time_point<std::chrono::steady_clock> clock_now)
-    {
-      log_header_sync_messages.insert(clock_now);
-    }
   };
   
   typedef raft::util::protocol_operation protocol_operation_type;
@@ -160,7 +155,6 @@ struct RaftProtocolOperationTestFixture
   typedef raft::util::linearizable_command_request_operation<typename _TestType::messages_type, test_protocol, typename test_protocol::client_endpoint_type> linearizable_command_request_operation_type;
 
   typedef raft::util::log_sync_operation<test_protocol> log_sync_operation_type;
-  typedef raft::util::log_header_sync_operation<test_protocol> log_header_sync_operation_type;
 
   vote_request_operation_type * create_vote_request_operation(test_protocol * proto, uint64_t request_id)
   {
@@ -220,10 +214,6 @@ struct RaftProtocolOperationTestFixture
   log_sync_operation_type * create_log_sync_operation(test_protocol * proto, uint64_t index, std::chrono::time_point<std::chrono::steady_clock> clock_now)
   {
     return new log_sync_operation_type(proto, index, clock_now);
-  }
-  log_header_sync_operation_type * create_log_header_sync_operation(test_protocol * proto, std::chrono::time_point<std::chrono::steady_clock> clock_now)
-  {
-    return new log_header_sync_operation_type(proto, clock_now);
   }
 
   void RequestVoteOperationTest()
@@ -622,38 +612,6 @@ struct RaftProtocolOperationTestFixture
       BOOST_CHECK(op_queue.empty());
     }
   }
-  void LogHeaderSyncOperationTest()
-  {
-    test_protocol proto;
-    auto now = std::chrono::steady_clock::now();
-    {  
-      protocol_operation_type * op = create_log_header_sync_operation(&proto, now);
-      op->destroy();
-    }
-    {  
-      protocol_operation_type * op = create_log_header_sync_operation(&proto, now);
-      op->complete(&proto);
-      BOOST_REQUIRE_EQUAL(1U, proto.log_header_sync_messages.size());
-      BOOST_CHECK(now == *proto.log_header_sync_messages.begin());
-    }
-    {  
-      protocol_operation_queue_type op_queue;
-      for(std::size_t i=0; i<10; ++i) {
-        protocol_operation_type * op = create_log_header_sync_operation(&proto, now + std::chrono::seconds(i));
-        op_queue.push_back(*op);
-      }
-      BOOST_REQUIRE_EQUAL(10U, op_queue.size());
-      for(std::size_t i=0; i<10; ++i) {
-        auto & front = op_queue.front();
-        op_queue.pop_front();
-        front.complete(&proto);
-        BOOST_REQUIRE_EQUAL(1U, proto.log_header_sync_messages.size());
-        BOOST_CHECK(now + std::chrono::seconds(i) == *proto.log_header_sync_messages.begin());
-        proto.log_header_sync_messages.clear();
-      }
-      BOOST_CHECK(op_queue.empty());
-    }
-  }
   void HeterogeneousQueueTest()
   {
     test_protocol proto;
@@ -751,12 +709,6 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(LogSyncOperationTest, _TestType, test_types)
 {
   RaftProtocolOperationTestFixture<_TestType> fixture;
   fixture.LogSyncOperationTest();
-}
-
-BOOST_AUTO_TEST_CASE_TEMPLATE(LogHeaderSyncOperationTest, _TestType, test_types)
-{
-  RaftProtocolOperationTestFixture<_TestType> fixture;
-  fixture.LogHeaderSyncOperationTest();
 }
 
 BOOST_AUTO_TEST_CASE_TEMPLATE(HeterogeneousQueueTest, _TestType, test_types)

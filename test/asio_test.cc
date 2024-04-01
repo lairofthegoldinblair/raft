@@ -16,14 +16,11 @@
 #include "test_utilities.hh"
 
 #include "asio/asio_server.hh"
-#include "asio/asio_block_device.hh"
 #include "examples/circular_buffer/circular_buffer.hh"
-#include "leveldb_log.hh"
 #include "native/messages.hh"
 #include "native/serialization.hh"
 #include "flatbuffers/raft_flatbuffer_messages.hh"
 #include "flatbuffers/serialization.hh"
-#include "posix_file.hh"
 #include "protocol.hh"
 
 #include <boost/test/unit_test.hpp>
@@ -38,236 +35,68 @@ struct log_init
 
 static log_init _log_init_;
 
+struct append_test_client_communicator
+{
+  using endpoint_type = uint32_t;
+
+  template<typename Response>
+  void send_open_session_response(Response &&, endpoint_type) { BOOST_FAIL("Unexpected client response"); }
+  template<typename Response>
+  void send_close_session_response(Response &&, endpoint_type) { BOOST_FAIL("Unexpected client response"); }
+  template<typename Response>
+  void send_client_response(Response &&, endpoint_type) { BOOST_FAIL("Unexpected client response"); }
+};
+
+struct append_test_writer : raft::test::log_header_write_test
+{
+  bool inline_completion;
+  raft::util::protocol_operation * pending {nullptr};
+  std::vector<uint64_t> submitted;
+  std::vector<uint64_t> completed;
+
+  explicit append_test_writer(bool complete_inline) : inline_completion(complete_inline) {}
+
+  ~append_test_writer()
+  {
+    if (pending) {
+      pending->destroy();
+    }
+  }
+
+  template<typename Callback>
+  void append_record(std::pair<boost::asio::const_buffer, raft::util::call_on_delete> && input,
+                     uint64_t index, Callback && cb)
+  {
+    BOOST_REQUIRE(pending == nullptr);
+    submitted.push_back(index);
+    const auto data = boost::asio::buffer_cast<const uint8_t *>(input.first);
+    std::vector<uint8_t> expected(data, data + input.first.size());
+    pending = raft::util::make_nullary_operation(
+      [this, input = std::move(input), index, expected = std::move(expected), cb = std::move(cb)]() mutable {
+        BOOST_CHECK_EQUAL(0, std::memcmp(input.first.data(), expected.data(), expected.size()));
+        completed.push_back(index);
+        input.second = raft::util::call_on_delete();
+        cb(boost::system::error_code());
+      });
+    if (inline_completion) {
+      complete();
+    }
+  }
+
+  void complete()
+  {
+    BOOST_REQUIRE(pending != nullptr);
+    auto operation = pending;
+    pending = nullptr;
+    operation->complete(this);
+  }
+};
+
 // Helper for comparing results
 static int32_t string_slice_compare(std::string_view str, raft::slice && sl)
 {
   std::string_view tmp(raft::slice::buffer_cast<const char *>(sl), raft::slice::buffer_size(sl));
   return str.compare(tmp);
-}
-
-BOOST_AUTO_TEST_CASE(LevelDBLogWriterTest)
-{
-  raft::posix::writable_file device("raft_test_log.bin");
-  raft::leveldb::log_writer<raft::posix::writable_file> writer(device);
-  std::vector<uint8_t> entry({ 0, 1, 2, 3, 4 });
-  writer.append_record(&entry[0], entry.size());
-}
-
-BOOST_AUTO_TEST_CASE(LevelDBAsioLogWriterTest)
-{
-  boost::asio::io_service ios;
-  int fd = ::open("raft_test_log.bin", O_WRONLY);
-  raft::asio::writable_file device(ios, fd);
-  raft::leveldb::log_writer<raft::asio::writable_file> writer(device);
-  std::vector<uint8_t> entry({ 100, 101, 102, 104, 105 });
-  writer.append_record(&entry[0], entry.size());
-  ios.run();
-  ::close(fd);
-}
-
-BOOST_AUTO_TEST_CASE(LevelDBAsioSequenceLogWriterTest)
-{
-  boost::asio::io_service ios;
-  int fd = ::open("raft_test_log.bin", O_WRONLY);
-  raft::asio::writable_file device(ios, fd);
-  raft::leveldb::log_writer<raft::asio::writable_file> writer(device);
-  for(int i=0; i<10000; ++i) {
-    std::string a((boost::format("This begins log record %1%") % i).str());
-    std::string b((boost::format("This continues the log record %1%") % i).str());
-    std::string c((boost::format("This finishes log record %1%") % i).str());
-    std::array<raft::slice, 3> slices = { raft::slice::create(a), raft::slice::create(b), raft::slice::create(c) };
-    writer.append_record(slices);
-  }
-  
-  ios.run();
-  ::close(fd);
-}
-
-// TODO: Do some templating in log writer so we don't need to do this
-
-struct stringstream_adapter
-{
-  std::stringstream & str_;
-  stringstream_adapter(std::stringstream & str) : str_(str) {}
-  
-  void write(const uint8_t * buf, std::size_t sz)
-  {
-    str_.write(reinterpret_cast<const char *>(buf), sz);
-  }
-
-  void flush()
-  {
-    str_.flush();
-  }
-};
-
-BOOST_AUTO_TEST_CASE(LevelDBStringStreamLogReaderTest)
-{
-  std::stringstream sstr;
-  stringstream_adapter adapted(sstr);
-  raft::leveldb::log_writer<stringstream_adapter> writer(adapted);
-  for(int i=0; i<10000; ++i) {
-    std::string a((boost::format("This begins log record %1%") % i).str());
-    std::string b((boost::format("This continues the log record %1%") % i).str());
-    std::string c((boost::format("This finishes log record %1%") % i).str());
-    std::array<raft::slice, 3> slices = { raft::slice::create(a), raft::slice::create(b), raft::slice::create(c) };
-    writer.append_record(slices);
-  }
-
-  std::string log_buffer = sstr.str();
-  {
-    // Lets read all of the records
-    raft::leveldb::record_reader r;
-    int next_record = 0;
-    for(std::size_t next_block=0; next_block < log_buffer.size(); next_block += raft::leveldb::BLOCK_SIZE) {
-      std::size_t block_size = (std::min)(raft::leveldb::BLOCK_SIZE, log_buffer.size()-next_block);
-      r.write_block(raft::slice(reinterpret_cast<const uint8_t *>(&log_buffer[next_block]), block_size));
-      r.run_all_enabled();
-      while(r.can_read_record()) {
-  	auto record_buffers = r.read_record();
-  	if (0 == record_buffers.size()) {
-  	  // EOF on stream
-  	  break;
-  	}
-  	std::string expected((boost::format("This begins log record %1%"
-  					    "This continues the log record %1%"
-  					    "This finishes log record %1%") % next_record).str());
-  	BOOST_CHECK_EQUAL(expected.size(), raft::slice::total_size(record_buffers));
-  	std::string actual;
-  	for(auto & s : record_buffers) {
-  	  actual.append(raft::slice::buffer_cast<const char *>(s), raft::slice::buffer_size(s));
-  	}
-  	BOOST_CHECK(boost::algorithm::equals(actual, expected));
-  	next_record += 1;
-  	r.run_all_enabled();
-      }
-    }
-    BOOST_CHECK_EQUAL(10000, next_record);
-  }
-  {
-    // Lets read all of the records starting from the third block for which the
-    // first complete record is 701.
-    // Set syncing mode to suppress errors
-    raft::leveldb::record_reader r(true);
-    int next_record = 701;
-    for(std::size_t next_block=2*raft::leveldb::BLOCK_SIZE; next_block < log_buffer.size(); next_block += raft::leveldb::BLOCK_SIZE) {
-      std::size_t block_size = (std::min)(raft::leveldb::BLOCK_SIZE, log_buffer.size()-next_block);
-      r.write_block(raft::slice(reinterpret_cast<const uint8_t *>(&log_buffer[next_block]), block_size));
-      r.run_all_enabled();
-      while(r.can_read_record()) {
-  	auto record_buffers = r.read_record();
-  	if (0 == record_buffers.size()) {
-  	  // EOF on stream
-  	  break;
-  	}
-  	std::string expected((boost::format("This begins log record %1%"
-  					    "This continues the log record %1%"
-  					    "This finishes log record %1%") % next_record).str());
-  	BOOST_CHECK_EQUAL(expected.size(), raft::slice::total_size(record_buffers));
-  	std::string actual;
-  	for(auto & s : record_buffers) {
-  	  actual.append(raft::slice::buffer_cast<const char *>(s), raft::slice::buffer_size(s));
-  	}
-  	BOOST_CHECK(boost::algorithm::equals(actual, expected));
-  	next_record += 1;
-  	r.run_all_enabled();
-      }
-    }
-    BOOST_CHECK_EQUAL(10000, next_record);
-  }
-}
-
-BOOST_AUTO_TEST_CASE(LevelDBMiddleFragmentSingleSliceTest)
-{
-  std::stringstream sstr;
-  stringstream_adapter adapted(sstr);
-  raft::leveldb::log_writer<stringstream_adapter> writer(adapted);
-  std::vector<raft::slice> slices;
-  std::stringstream expected;
-  expected << "This begins the log record";
-  for(int i=0; i<3000; ++i) {
-    expected << (boost::format("This continues the log record %1%") % i).str();
-  }
-  expected << "This finishes the log record";
-  std::string rec = expected.str();  
-  slices.push_back(raft::slice::create(rec));
-  writer.append_record(slices);
-
-  std::string log_buffer = sstr.str();
-  {
-    // Lets read all of the records
-    raft::leveldb::record_reader r;
-    int next_record = 0;
-    for(std::size_t next_block=0; next_block < log_buffer.size(); next_block += raft::leveldb::BLOCK_SIZE) {
-      std::size_t block_size = (std::min)(raft::leveldb::BLOCK_SIZE, log_buffer.size()-next_block);
-      r.write_block(raft::slice(reinterpret_cast<const uint8_t *>(&log_buffer[next_block]), block_size));
-      r.run_all_enabled();
-      while(r.can_read_record()) {
-  	auto record_buffers = r.read_record();
-  	if (0 == record_buffers.size()) {
-  	  // EOF on stream
-  	  break;
-  	}
-  	std::stringstream actual;
-  	for(auto & s : record_buffers) {
-  	  actual.write(raft::slice::buffer_cast<const char *>(s), raft::slice::buffer_size(s));
-  	}
-  	BOOST_CHECK(boost::algorithm::equals(actual.str(), expected.str()));
-  	next_record += 1;
-  	r.run_all_enabled();
-      }
-    }
-    BOOST_CHECK_EQUAL(1, next_record);
-  }
-}
-
-BOOST_AUTO_TEST_CASE(LevelDBMiddleFragmentManySlicesTest)
-{
-  std::stringstream sstr;
-  stringstream_adapter adapted(sstr);
-  raft::leveldb::log_writer<stringstream_adapter> writer(adapted);
-  std::vector<std::string> strings;
-  std::vector<raft::slice> slices;
-  std::stringstream expected;
-  strings.push_back("This begins the log record");
-  expected << strings.back();
-  slices.push_back(raft::slice::create(strings.back()));
-  for(int i=0; i<3000; ++i) {
-    strings.push_back((boost::format("This continues the log record %1%") % i).str());
-    expected << strings.back();
-    slices.push_back(raft::slice::create(strings.back()));
-  }
-  strings.push_back("This finishes the log record");
-  expected << strings.back();
-  slices.push_back(raft::slice::create(strings.back()));
-  writer.append_record(slices);
-
-  std::string log_buffer = sstr.str();
-  {
-    // Lets read all of the records
-    raft::leveldb::record_reader r;
-    int next_record = 0;
-    for(std::size_t next_block=0; next_block < log_buffer.size(); next_block += raft::leveldb::BLOCK_SIZE) {
-      std::size_t block_size = (std::min)(raft::leveldb::BLOCK_SIZE, log_buffer.size()-next_block);
-      r.write_block(raft::slice(reinterpret_cast<const uint8_t *>(&log_buffer[next_block]), block_size));
-      r.run_all_enabled();
-      while(r.can_read_record()) {
-  	auto record_buffers = r.read_record();
-  	if (0 == record_buffers.size()) {
-  	  // EOF on stream
-  	  break;
-  	}
-  	std::stringstream actual;
-  	for(auto & s : record_buffers) {
-  	  actual.write(raft::slice::buffer_cast<const char *>(s), raft::slice::buffer_size(s));
-  	}
-  	BOOST_CHECK(boost::algorithm::equals(actual.str(), expected.str()));
-  	next_record += 1;
-  	r.run_all_enabled();
-      }
-    }
-    BOOST_CHECK_EQUAL(1, next_record);
-  }
 }
 
 // Test types corresponding to native and flatbuffers
@@ -459,6 +288,17 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(RaftCheckpointHeaderSerializationTest, _TestType, 
     BOOST_CHECK_EQUAL(i, server_description_traits::id(&simple_configuration_description_traits::get(&configuration_description_traits::from(&checkpoint_header_traits::configuration(&header)), i)));
     BOOST_CHECK_EQUAL(0, server_description_traits::address(&simple_configuration_description_traits::get(&configuration_description_traits::from(&checkpoint_header_traits::configuration(&header)), i)).compare((boost::format("192.168.1.%1%") % (i+1)).str()));
   }
+}
+
+BOOST_AUTO_TEST_CASE_TEMPLATE(RaftLogEntrySerializationTest, _TestType, test_types)
+{
+  typedef typename _TestType::messages_type::log_entry_traits_type log_entry_traits;
+  typedef typename _TestType::builders_type::log_entry_builder_type log_entry_builder;
+  typedef typename _TestType::serialization_type serialization_type;
+  auto le = log_entry_builder().term(1).cluster_time(7823).data("1").finish();
+  auto buf = serialization_type::serialize(*le.first);
+  auto le2 = serialization_type::deserialize_log_entry(std::move(buf));
+  BOOST_CHECK_EQUAL(log_entry_traits::term(le.first), log_entry_traits::term(le2.first));
 }
 
 BOOST_AUTO_TEST_CASE_TEMPLATE(RaftRequestVoteAsioSerializationTest, _TestType, test_types)
@@ -1049,31 +889,24 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(RaftAsioWriteQueueTest, _TestType, test_types)
 
 struct auto_io_service_thread
 {
-  bool shutdown_;
   std::thread server_thread_;
   auto_io_service_thread(boost::asio::io_service & ios)
     :
-    shutdown_(false),
     server_thread_([this, &ios]() {
-                     while(!this->shutdown_) {
-                       boost::system::error_code ec;
-                       ios.run_one(ec);
-                     }
-                   })
+      ios.run();
+    })
   {
   }
   ~auto_io_service_thread()
   {
-    shutdown();
   }
 
-  void shutdown()
+  void join()
   {
-    shutdown_ = true;
     if (server_thread_.joinable()) {
       server_thread_.join();
     }
-  }
+  }    
 };
 
 template<typename _TestType>
@@ -1102,21 +935,22 @@ public:
   boost::asio::io_service ios;
   boost::asio::ip::tcp::endpoint ep1;
   boost::asio::ip::tcp::endpoint cep1;
-  tcp_server_type s1;
+  std::unique_ptr<tcp_server_type> s1;
   boost::asio::ip::tcp::endpoint ep2;
   boost::asio::ip::tcp::endpoint cep2;
-  tcp_server_type s2;
+  std::unique_ptr<tcp_server_type> s2;
   boost::asio::ip::tcp::endpoint ep3;
   boost::asio::ip::tcp::endpoint cep3;
-  tcp_server_type s3;
+  std::unique_ptr<tcp_server_type> s3;
 
   std::array<tcp_server_type *, 3> servers;
+  std::array<tcp_server_type *, 3> old_servers;
 
   std::array<boost::asio::ip::tcp::endpoint, 3> client_endpoints;
   uint64_t leader_id = std::numeric_limits<uint64_t>::max();
   uint64_t configuration_id = 0;
   std::array<std::string, 4> cmds;
-  auto_io_service_thread server_thread;
+  std::unique_ptr<auto_io_service_thread> server_thread;
 
   static void create_test_directory(boost::filesystem::path & dir)
   {
@@ -1142,6 +976,14 @@ public:
     return dir.c_str();
   }
 
+  static std::string log_directory_no_clean(uint32_t i)
+  {
+    boost::filesystem::path dir(::getenv("HOME"));
+    dir /= "tmp";
+    dir /= (boost::format("raft_log_dir_%1%") % i).str();
+    return dir.c_str();
+  }
+
   template<typename _Config>
   RaftAsioTestFixture(_Config make_config)
     :
@@ -1149,77 +991,82 @@ public:
     // 813x ports are for clients to connect
     ep1(boost::asio::ip::tcp::v4(), 9133),
     cep1(boost::asio::ip::tcp::v4(), 8133),
-    s1(ios, 0, ep1, cep1, make_config(0), log_directory(1)),
+    s1(std::make_unique<tcp_server_type>(ios, 0, ep1, cep1, make_config(0), log_directory(1))),
     ep2(boost::asio::ip::tcp::v4(), 9134),
     cep2(boost::asio::ip::tcp::v4(), 8134),
-    s2(ios, 1, ep2, cep2, make_config(1), log_directory(2)),
+    s2(std::make_unique<tcp_server_type>(ios, 1, ep2, cep2, make_config(1), log_directory(2))),
     ep3(boost::asio::ip::tcp::v4(), 9135),
     cep3(boost::asio::ip::tcp::v4(), 8135),
-    s3(ios, 2, ep3, cep3, make_config(2), log_directory(3)),
-    servers({ &s1, &s2, &s3 }),
+    s3(std::make_unique<tcp_server_type>(ios, 2, ep3, cep3, make_config(2), log_directory(3))),
+    servers({ s1.get(), s2.get(), s3.get() }),
+    old_servers({ nullptr, nullptr, nullptr }),
     client_endpoints({ cep1, cep2, cep3 }),
     cmds({ "foo", "bar", "baz", "bat" }),
-    server_thread(ios)
+    server_thread(std::make_unique<auto_io_service_thread>(ios))
   {
   }
 
   template<typename _Container>
   void determine_leadership(const _Container & ids)
   {
-  
-    // Wait for leadership to settle
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
-
+    auto timeout = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    
     // Validate leadership
     leader_id = std::numeric_limits<uint64_t>::max();
   
     // Create a client session
-    for(auto i : ids) {
-      std::array<boost::asio::ip::tcp::endpoint, 1> eps = { client_endpoints[i] };
-      boost::asio::ip::tcp::socket client_socket(ios);
-      boost::asio::connect(client_socket, eps);
-      uint64_t session_id = 0;
-      {
-        open_session_request_builder bld;
-        auto msg = bld.finish();
-        auto result = serialization_type::serialize(boost::asio::buffer(new uint8_t [1024], 1024), std::move(msg));
-        auto bytes_transferred = boost::asio::write(client_socket, result.first);
-        BOOST_TEST(bytes_transferred == boost::asio::buffer_size(result.first));
-        raft::asio::rpc_header header;
-        bytes_transferred = boost::asio::read(client_socket, boost::asio::buffer(&header, sizeof(raft::asio::rpc_header)));
-        BOOST_TEST(bytes_transferred == sizeof(raft::asio::rpc_header));
-        BOOST_TEST(header.magic == raft::asio::rpc_header::MAGIC());
-        BOOST_TEST(header.payload_length > 0);
-        BOOST_TEST(header.operation == serialization_type::OPEN_SESSION_RESPONSE);
-        uint8_t *  buf = new uint8_t [header.payload_length];
-        raft::util::call_on_delete deleter([ptr = buf](){ delete [] ptr; });    
-        bytes_transferred = boost::asio::read(client_socket, boost::asio::buffer(&buf[0], header.payload_length));
-        BOOST_TEST(bytes_transferred == header.payload_length);
-        boost::asio::const_buffer asio_buf(buf, header.payload_length);
-        auto resp = serialization_type::deserialize_open_session_response(asio_buf, std::move(deleter));
-        session_id = open_session_response_traits::session_id(resp);
+    while(leader_id == std::numeric_limits<uint64_t>::max() &&
+          std::chrono::steady_clock::now() < timeout) {
+      for(auto i : ids) {
+        std::array<boost::asio::ip::tcp::endpoint, 1> eps = { client_endpoints[i] };
+        boost::asio::ip::tcp::socket client_socket(ios);
+        boost::asio::connect(client_socket, eps);
+        uint64_t session_id = 0;
+        {
+          open_session_request_builder bld;
+          auto msg = bld.finish();
+          auto result = serialization_type::serialize(boost::asio::buffer(new uint8_t [1024], 1024), std::move(msg));
+          auto bytes_transferred = boost::asio::write(client_socket, result.first);
+          BOOST_TEST(bytes_transferred == boost::asio::buffer_size(result.first));
+          raft::asio::rpc_header header;
+          bytes_transferred = boost::asio::read(client_socket, boost::asio::buffer(&header, sizeof(raft::asio::rpc_header)));
+          BOOST_TEST(bytes_transferred == sizeof(raft::asio::rpc_header));
+          BOOST_TEST(header.magic == raft::asio::rpc_header::MAGIC());
+          BOOST_TEST(header.payload_length > 0);
+          BOOST_TEST(header.operation == serialization_type::OPEN_SESSION_RESPONSE);
+          uint8_t *  buf = new uint8_t [header.payload_length];
+          raft::util::call_on_delete deleter([ptr = buf](){ delete [] ptr; });    
+          bytes_transferred = boost::asio::read(client_socket, boost::asio::buffer(&buf[0], header.payload_length));
+          BOOST_TEST(bytes_transferred == header.payload_length);
+          boost::asio::const_buffer asio_buf(buf, header.payload_length);
+          auto resp = serialization_type::deserialize_open_session_response(asio_buf, std::move(deleter));
+          session_id = open_session_response_traits::session_id(resp);
+        }
+        if (session_id > 0) {
+          // Should  only be at most one leader
+          BOOST_TEST(leader_id == std::numeric_limits<uint64_t>::max());
+          leader_id = i;
+          close_session_request_builder bld;
+          auto msg = bld.session_id(session_id).finish();
+          auto result = serialization_type::serialize(boost::asio::buffer(new uint8_t [1024], 1024), std::move(msg));
+          auto bytes_transferred = boost::asio::write(client_socket, result.first);
+          BOOST_TEST(bytes_transferred == boost::asio::buffer_size(result.first));
+          raft::asio::rpc_header header;
+          bytes_transferred = boost::asio::read(client_socket, boost::asio::buffer(&header, sizeof(raft::asio::rpc_header)));
+          BOOST_TEST(bytes_transferred == sizeof(raft::asio::rpc_header));
+          BOOST_TEST(header.magic == raft::asio::rpc_header::MAGIC());
+          BOOST_TEST(header.payload_length > 0);
+          BOOST_TEST(header.operation == serialization_type::CLOSE_SESSION_RESPONSE);
+          uint8_t *  buf = new uint8_t [header.payload_length];
+          raft::util::call_on_delete deleter([ptr = buf](){ delete [] ptr; });    
+          bytes_transferred = boost::asio::read(client_socket, boost::asio::buffer(&buf[0], header.payload_length));
+          BOOST_TEST(bytes_transferred == header.payload_length);
+          boost::asio::const_buffer asio_buf(buf, header.payload_length);
+          auto resp = serialization_type::deserialize_close_session_response(asio_buf, std::move(deleter));
+        }
       }
-      if (session_id > 0) {
-        // Should  only be at most one leader
-        BOOST_TEST(leader_id == std::numeric_limits<uint64_t>::max());
-        leader_id = i;
-        close_session_request_builder bld;
-        auto msg = bld.session_id(session_id).finish();
-        auto result = serialization_type::serialize(boost::asio::buffer(new uint8_t [1024], 1024), std::move(msg));
-        auto bytes_transferred = boost::asio::write(client_socket, result.first);
-        BOOST_TEST(bytes_transferred == boost::asio::buffer_size(result.first));
-        raft::asio::rpc_header header;
-        bytes_transferred = boost::asio::read(client_socket, boost::asio::buffer(&header, sizeof(raft::asio::rpc_header)));
-        BOOST_TEST(bytes_transferred == sizeof(raft::asio::rpc_header));
-        BOOST_TEST(header.magic == raft::asio::rpc_header::MAGIC());
-        BOOST_TEST(header.payload_length > 0);
-        BOOST_TEST(header.operation == serialization_type::CLOSE_SESSION_RESPONSE);
-        uint8_t *  buf = new uint8_t [header.payload_length];
-        raft::util::call_on_delete deleter([ptr = buf](){ delete [] ptr; });    
-        bytes_transferred = boost::asio::read(client_socket, boost::asio::buffer(&buf[0], header.payload_length));
-        BOOST_TEST(bytes_transferred == header.payload_length);
-        boost::asio::const_buffer asio_buf(buf, header.payload_length);
-        auto resp = serialization_type::deserialize_close_session_response(asio_buf, std::move(deleter));
+      if(leader_id == std::numeric_limits<uint64_t>::max()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
       }
     }
     // Should be exactly one leader
@@ -1373,10 +1220,39 @@ public:
     }  
   }
 
+  void restart_servers()
+  {
+    auto empty_config = [] () {
+      return std::pair<const log_entry_type *, raft::util::call_on_delete>(nullptr, raft::util::call_on_delete());
+    };
+
+    // Fully shutdown servers (and sockets) before creating new ones
+    old_servers = servers;
+    s1.reset();
+    s2.reset();
+    s3.reset();
+    ios.reset();
+    s1 = std::make_unique<tcp_server_type>(ios, 0, ep1, cep1, empty_config(), log_directory_no_clean(1));
+    s2 = std::make_unique<tcp_server_type>(ios, 1, ep2, cep2, empty_config(), log_directory_no_clean(2));
+    s3 = std::make_unique<tcp_server_type>(ios, 2, ep3, cep3, empty_config(), log_directory_no_clean(3));
+    servers[0] = s1.get();
+    servers[1] = s2.get();
+    servers[2] = s3.get();
+    server_thread = std::make_unique<auto_io_service_thread>(ios);
+  }
+
+  void shutdown()
+  {
+    for(auto s : servers) {
+      s->shutdown();
+    }
+    server_thread->join();
+    server_thread.reset();
+  }
+
   void shutdown_and_check_state_machines()
   {
-    server_thread.shutdown();
-
+    shutdown();
     for(auto s : servers) {
       BOOST_TEST_REQUIRE(cmds.size() == s->state_machine().commands.size());
       for(std::size_t i=0; i<cmds.size(); ++i) {
@@ -1411,6 +1287,35 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(RaftAsioTest, _TestType, test_types)
   test.shutdown_and_check_state_machines();
 }
 
+BOOST_AUTO_TEST_CASE_TEMPLATE(RaftAsioShutdownAndRestartTest, _TestType, test_types)
+{
+  typedef typename _TestType::messages_type::log_entry_type log_entry_type;
+  typedef typename _TestType::builders_type::log_entry_builder_type log_entry_builder;
+  auto make_config = [](std::size_t i) {
+                         log_entry_builder leb;
+                         {	
+                           auto cb = leb.term(0).configuration();
+                           {
+                             auto scb = cb.from();
+                             scb.server().id(0).address("127.0.0.1:9133");
+                             scb.server().id(1).address("127.0.0.1:9134");
+                             scb.server().id(2).address("127.0.0.1:9135");
+                           }
+                           cb.to();
+                         }
+                         return leb.finish();
+                     };
+  RaftAsioTestFixture<_TestType> test(make_config);
+  std::set<std::size_t> candidates = { 0, 1, 2 };
+  test.determine_leadership(candidates);
+  test.append_strings();
+  test.shutdown_and_check_state_machines();
+  // Restarting should replay the logs and restore state
+  test.restart_servers();
+  test.determine_leadership(candidates);
+  test.shutdown_and_check_state_machines();
+}
+
 BOOST_AUTO_TEST_CASE_TEMPLATE(RaftAsioGetConfigurationTest, _TestType, test_types)
 {
   typedef typename _TestType::messages_type::log_entry_type log_entry_type;
@@ -1433,6 +1338,7 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(RaftAsioGetConfigurationTest, _TestType, test_type
   std::set<std::size_t> candidates = { 0, 1, 2 };
   test.determine_leadership(candidates);
   test.get_configuration(3);
+  test.shutdown();
 }
 
 BOOST_AUTO_TEST_CASE_TEMPLATE(RaftAsioAddServerTest, _TestType, test_types)
@@ -1490,6 +1396,10 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(RaftAsioRemoveServerTest, _TestType, test_types)
   test.append_strings();
   test.get_configuration(3);
   test.update_configuration(2);
+  if (test.leader_id == 2) {
+    candidates = { 0, 1 };
+    test.determine_leadership(candidates);
+  }
   test.get_configuration(2);
   test.shutdown_and_check_state_machines();
 }
@@ -1523,6 +1433,43 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(RaftAsioAddServerAfterCheckpointTest, _TestType, t
   test.append_strings();
   test.update_configuration(3);
   test.get_configuration(3);
+  test.shutdown_and_check_state_machines();
+}
+
+BOOST_AUTO_TEST_CASE_TEMPLATE(RaftAsioRestartServerAfterCheckpointTest, _TestType, test_types)
+{
+  typedef typename _TestType::messages_type::log_entry_type log_entry_type;
+  typedef typename _TestType::builders_type::log_entry_builder_type log_entry_builder;
+  // Start with configuration with just server 0
+  auto make_config = [](std::size_t i) {
+                       if (0 == i) {
+                         log_entry_builder leb;
+                         {	
+                           auto cb = leb.term(0).configuration();
+                           {
+                             auto scb = cb.from();
+                             scb.server().id(0).address("127.0.0.1:9133");
+                           }
+                           cb.to();
+                         }
+                         return leb.finish();
+                       } else {
+                         return std::pair<const log_entry_type *, raft::util::call_on_delete>(nullptr, raft::util::call_on_delete());
+                       }
+                     };
+  RaftAsioTestFixture<_TestType> test(make_config);
+  test.servers[0]->checkpoint_interval(5);
+  std::set<std::size_t> candidates = { 0 };
+  test.determine_leadership(candidates);
+  test.get_configuration(1);
+  test.update_configuration(3);
+  test.get_configuration(3);
+  test.append_strings();
+  test.shutdown_and_check_state_machines();
+  // Restarting should replay the logs and restore state
+  candidates = { 0, 1, 2 };
+  test.restart_servers();
+  test.determine_leadership(candidates);
   test.shutdown_and_check_state_machines();
 }
 
@@ -1895,12 +1842,62 @@ public:
   }
 };
   
-typedef raft::protocol<flatbuffer_communicator_metafunction, raft::test::in_memory_checkpoint_metafunction, raft::fbs::messages> test_raft_type;
+BOOST_AUTO_TEST_CASE_TEMPLATE(ProtocolBoxSerializesInlineAndDeferredAppends, TestType, test_types)
+{
+  using messages = typename TestType::messages_type;
+  using builders = typename TestType::builders_type;
+  using serialization = typename TestType::serialization_type;
+  using machine = logger<messages, serialization, raft::asio::checkpoint_metafunction<serialization>>;
+  using box_type = raft::asio::protocol_box<messages, builders, serialization,
+    machine, append_test_client_communicator, append_test_writer>;
+  for (bool inline_completion : {true, false}) {
+    boost::asio::io_service ios;
+    std::mutex mutex;
+    raft::util::protocol_operation::queue_type operations;
+    raft::asio::multi_thread_checkpoint_policy::service service(ios, mutex, operations);
+    typename box_type::checkpoint_data_store_type store(service,
+      (boost::filesystem::temp_directory_path() / boost::filesystem::unique_path("raft-append-%%%%-%%%%")).string());
+    typename box_type::communicator_type comm(ios, boost::asio::ip::tcp::endpoint());
+    typename box_type::configuration_manager_type configuration(0);
+    append_test_client_communicator client;
+    append_test_writer writer(inline_completion);
+    raft::native::configuration_description description;
+    description.from.servers = {{0, "127.0.0.1:7777"}, {1, "127.0.0.1:7778"}};
+    box_type box(configuration, messages::log_entry_traits_type::create_configuration(
+      0, 0, configuration_description_view(description)), comm, client, writer, store);
+    auto first = messages::log_entry_traits_type::create_noop(0, 0);
+    auto second = messages::log_entry_traits_type::create_noop(0, 0);
+    using request_builder = typename builders::append_entry_request_builder_type;
+    box.on_append_entry_request(request_builder().request_id(1).recipient_id(0)
+      .term_number(0).leader_id(1).log_index_begin(1).previous_log_term(0)
+      .leader_commit_index_end(0).entry(first).entry(second).finish());
+    box.handle_timer();
+    BOOST_REQUIRE_EQUAL(writer.submitted.size(), inline_completion ? 3U : 1U);
+    box.handle_timer();
+    BOOST_CHECK_EQUAL(writer.submitted.size(), inline_completion ? 3U : 1U);
+    unsigned steps = 0;
+    while (writer.pending != nullptr) {
+      BOOST_REQUIRE(++steps < 4U);
+      writer.complete();
+    }
+    const std::vector<uint64_t> expected {0, 1, 2};
+    BOOST_CHECK(writer.submitted == expected);
+    BOOST_CHECK(writer.completed == expected);
+    box.handle_timer();
+    BOOST_CHECK(writer.submitted == expected);
+  }
+}
+
+typedef raft::protocol<flatbuffer_communicator_metafunction,
+                       raft::test::in_memory_checkpoint_metafunction,
+                       raft::test::in_memory_log_metafunction,
+                       raft::fbs::messages> test_raft_type;
 
 BOOST_AUTO_TEST_CASE(RaftFlatBufferConstructProtocolTest)
 {
   test_raft_type::communicator_type comm;
-  test_raft_type::log_type l;
+  typename test_raft_type::log_type::backing_store_type log_backing_store;
+  test_raft_type::log_type l(log_backing_store);
   test_raft_type::checkpoint_data_store_type store;
 
   raft::native::configuration_description five_servers;
@@ -1908,7 +1905,12 @@ BOOST_AUTO_TEST_CASE(RaftFlatBufferConstructProtocolTest)
   test_raft_type::configuration_manager_type cm(0);
   
   l.append(raft::fbs::log_entry_traits::create_configuration(0, 0, configuration_description_view(five_servers)));
-  l.update_header(0, test_raft_type::INVALID_PEER_ID());
+  l.update_header(0, raft::INVALID_PEER_ID);
+
+  // Make sure the config manager is in sync with the configuration descriptions
+  // in the log
+  cm.add_logged_description(l.index_begin(), l.entry(l.index_begin()), std::chrono::steady_clock::now()); 
+  
   test_raft_type proto(comm, l, store, cm);
   bool restored = false;
   proto.start(std::chrono::steady_clock::now(), [&restored](std::chrono::time_point<std::chrono::steady_clock> clock_now){ BOOST_TEST(!restored); restored = true; });
@@ -1932,7 +1934,7 @@ BOOST_AUTO_TEST_CASE(RaftFlatBufferConstructProtocolTest)
   BOOST_CHECK_EQUAL(term, proto.current_term());
   BOOST_CHECK_EQUAL(test_raft_type::FOLLOWER, proto.get_state());
   BOOST_CHECK_EQUAL(0U, comm.q2.size());
-  proto.on_log_header_sync();
+  log_backing_store.callback_(std::chrono::steady_clock::now());
   BOOST_CHECK(!proto.log_header_sync_required());
   BOOST_CHECK_EQUAL(term, proto.current_term());
   BOOST_CHECK_EQUAL(test_raft_type::FOLLOWER, proto.get_state());
@@ -1946,6 +1948,4 @@ BOOST_AUTO_TEST_CASE(RaftFlatBufferConstructProtocolTest)
     BOOST_CHECK_EQUAL(term, traits::request_term_number(msg));
   }
 }
-
-
 

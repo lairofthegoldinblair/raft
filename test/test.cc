@@ -409,7 +409,10 @@ struct communicator_metafunction
   };
 };
 
-typedef raft::protocol<communicator_metafunction, raft::test::in_memory_checkpoint_metafunction, raft::native::messages> test_raft_type;
+typedef raft::protocol<communicator_metafunction,
+                       raft::test::in_memory_checkpoint_metafunction,
+                       raft::test::in_memory_log_metafunction,
+                       raft::native::messages> test_raft_type;
 
 struct init_logging
 {
@@ -654,7 +657,10 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(BasicTemplatedStateMachineTests, _TestType, test_t
   typedef typename _TestType::messages_type::append_checkpoint_chunk_request_traits_type append_checkpoint_chunk_request_traits;
   typedef typename _TestType::builders_type::append_checkpoint_chunk_request_builder_type append_checkpoint_chunk_request_builder;
   typedef typename _TestType::messages_type::log_entry_traits_type log_entry_traits;
-  typedef raft::protocol<raft::test::generic_communicator_metafunction, raft::test::in_memory_checkpoint_metafunction, typename _TestType::messages_type> raft_type;
+  typedef raft::protocol<raft::test::generic_communicator_metafunction,
+                         raft::test::in_memory_checkpoint_metafunction,
+                         raft::test::in_memory_log_metafunction,
+                         typename _TestType::messages_type> raft_type;
   typedef raft::test::client<typename _TestType::messages_type> client_type;
 
   auto time_base = std::chrono::steady_clock::now();
@@ -692,7 +698,8 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(BasicTemplatedStateMachineTests, _TestType, test_t
 
   typename raft_type::communicator_type comm;
   client_type c;  
-  typename raft_type::log_type l;
+  typename raft_type::log_type::backing_store_type log_backing_store;
+  typename raft_type::log_type l(log_backing_store);
   typename raft_type::checkpoint_data_store_type store;
 
   raft_type s(comm, l, store, cm, now);
@@ -709,7 +716,7 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(BasicTemplatedStateMachineTests, _TestType, test_t
   BOOST_CHECK_EQUAL(get_cluster_time(time_base, cluster_now), s.cluster_time());
   BOOST_CHECK_EQUAL(raft_type::CANDIDATE, s.get_state());
   BOOST_CHECK(s.log_header_sync_required());
-  s.on_log_header_sync(now);
+  log_backing_store.callback_(now);
   BOOST_CHECK(!s.log_header_sync_required());
   BOOST_CHECK(boost::logic::indeterminate(s.get_peer_from_id(1).vote_));
   BOOST_CHECK(boost::logic::indeterminate(s.get_peer_from_id(2).vote_));
@@ -731,7 +738,7 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(BasicTemplatedStateMachineTests, _TestType, test_t
   BOOST_CHECK_EQUAL(get_cluster_time(time_base, cluster_now), s.cluster_time());
   BOOST_CHECK_EQUAL(test_raft_type::CANDIDATE, s.get_state());
   BOOST_CHECK(s.log_header_sync_required());
-  s.on_log_header_sync(now);
+  log_backing_store.callback_(now);
   BOOST_CHECK(!s.log_header_sync_required());
   BOOST_CHECK(boost::logic::indeterminate(s.get_peer_from_id(1).vote_));
   BOOST_CHECK(boost::logic::indeterminate(s.get_peer_from_id(2).vote_));
@@ -1006,21 +1013,26 @@ BOOST_AUTO_TEST_CASE(InitializeFromNonEmptyLog)
   // Valid initialization must either be completely empty or there must be a configuration
   // somewhere (log or checkpoint).
   test_raft_type::communicator_type comm;
-  test_raft_type::log_type l;
+  typename test_raft_type::log_type::backing_store_type log_backing_store;
+  test_raft_type::log_type l(log_backing_store);
   test_raft_type::checkpoint_data_store_type store;
-
+  
   l.append(test_raft_type::get_bootstrap_log_entry(2, "192.168.1.1"));
   uint64_t term = l.last_entry_term();
   BOOST_CHECK_EQUAL(0U, term);
   auto cluster_time = l.last_entry_cluster_time();
   BOOST_CHECK_EQUAL(0U, cluster_time);
-  l.update_header(term, test_raft_type::INVALID_PEER_ID());
- 
+  l.update_header(term, raft::INVALID_PEER_ID);
+
   auto time_base = std::chrono::steady_clock::now();
   // Tracks our synthetic wall clock
   auto now = time_base;
 
+  // Make sure the config manager is in sync with the configuration descriptions
+  // in the log
   test_raft_type::configuration_manager_type cm(2);
+  cm.add_logged_description(l.index_begin(), l.entry(l.index_begin()), now);
+ 
   test_raft_type s(comm, l, store, cm, now);
   bool restored = false;
   s.start(now, [&restored](std::chrono::time_point<std::chrono::steady_clock> clock_now){ BOOST_TEST(!restored); restored = true; });
@@ -1043,37 +1055,13 @@ BOOST_AUTO_TEST_CASE(InitializeFromNonEmptyLog)
   BOOST_CHECK_EQUAL(test_raft_type::CANDIDATE, s.get_state());
   BOOST_CHECK(s.log_header_sync_required());
   now += std::chrono::milliseconds(500);
-  s.on_log_header_sync(now);
+  log_backing_store.callback_(now);
   BOOST_CHECK(!s.log_header_sync_required());
   BOOST_CHECK_EQUAL(test_raft_type::LEADER, s.get_state());
   // Cluster time updates now that we are leader with NOOP log entry using timestamp
   // of the log header sync.
   BOOST_CHECK_EQUAL(get_cluster_time(time_base, now), s.cluster_time());
 }
-
-struct log_header_write_test : public raft::log_header_write
-{
-  uint64_t current_term_ = std::numeric_limits<uint64_t>::max();
-  uint64_t voted_for_ = std::numeric_limits<uint64_t>::max();
-
-  void async_write_log_header(uint64_t current_term, uint64_t voted_for) override
-  {
-    current_term_ = current_term;
-    voted_for_ = voted_for;
-  }
-
-  bool empty() const
-  {
-    return current_term_ == std::numeric_limits<uint64_t>::max() &&
-      voted_for_ == std::numeric_limits<uint64_t>::max();
-  }
-
-  void reset()
-  {
-    current_term_ = std::numeric_limits<uint64_t>::max();
-    voted_for_ = std::numeric_limits<uint64_t>::max();
-  }
-};
 
 template<typename _TestType>
 class RaftTestBase : public raft::test::RaftTestFixtureBase<_TestType>
@@ -1106,7 +1094,10 @@ public:
   typedef typename _TestType::messages_type::set_configuration_request_traits_type set_configuration_request_traits;
   typedef typename _TestType::builders_type::set_configuration_request_builder_type set_configuration_request_builder;
   typedef typename _TestType::builders_type::log_entry_builder_type log_entry_builder;
-  typedef raft::protocol<raft::test::generic_communicator_metafunction, raft::test::in_memory_checkpoint_metafunction, messages_type> raft_type;
+  typedef raft::protocol<raft::test::generic_communicator_metafunction,
+                         raft::test::in_memory_checkpoint_metafunction,
+                         raft::test::in_memory_log_metafunction,
+                         messages_type> raft_type;
   typedef typename raft_type::checkpoint_block_type checkpoint_block_type;
 
   RaftTestBase(raft::test::TestFixtureInitialization init = raft::test::TestFixtureInitialization::CHECKPOINT)
@@ -1142,7 +1133,7 @@ public:
     }
     BOOST_CHECK_EQUAL(this->initial_cluster_time, this->protocol->cluster_time());
     BOOST_CHECK(this->protocol->log_header_sync_required());
-    this->protocol->on_log_header_sync();
+    this->log_header_write_.callback_(this->now);
     BOOST_CHECK(!this->protocol->log_header_sync_required());
     BOOST_CHECK_EQUAL(1U, this->protocol->current_term());
     BOOST_CHECK_EQUAL(7823U, this->protocol->cluster_time());
@@ -1241,7 +1232,7 @@ public:
       this->protocol->on_append_entry_request(std::move(msg));
     }
     BOOST_CHECK(this->protocol->log_header_sync_required());
-    this->protocol->on_log_header_sync();
+    this->log_header_write_.callback_(this->now);
     BOOST_CHECK(!this->protocol->log_header_sync_required());
     BOOST_CHECK_EQUAL(3U, this->protocol->current_term());
     BOOST_CHECK_EQUAL(7826U, this->protocol->cluster_time());
@@ -1266,6 +1257,9 @@ public:
       this->protocol->on_append_entry_request(std::move(msg));
     }
     BOOST_CHECK(!this->protocol->log_header_sync_required());
+    BOOST_CHECK(this->protocol->log_truncate_suffix_required());
+    this->log_header_write_.truncate_suffix_completion_(this->now);
+    BOOST_CHECK(!this->protocol->log_truncate_suffix_required());
     BOOST_CHECK_EQUAL(3U, this->protocol->current_term());
     BOOST_CHECK_EQUAL(8004U, this->protocol->cluster_time());
     BOOST_CHECK_EQUAL(raft_type::FOLLOWER, this->protocol->get_state());
@@ -1403,7 +1397,7 @@ public:
     BOOST_CHECK_EQUAL(this->initial_cluster_time, this->protocol->cluster_time());
     BOOST_CHECK_EQUAL(raft_type::FOLLOWER, this->protocol->get_state());
     BOOST_CHECK_EQUAL(0U, this->comm.q.size());
-    this->protocol->on_log_header_sync(this->now);
+    this->log_header_write_.callback_(this->now);
     BOOST_CHECK(!this->protocol->log_header_sync_required());
 
     // TODO: Validate that the 2 append entries have beeen processed and are
@@ -1442,7 +1436,7 @@ public:
     BOOST_CHECK_EQUAL(0U, this->comm.q.size());
     BOOST_CHECK_EQUAL(1U, this->log_header_write_.current_term_);
     BOOST_CHECK_EQUAL(1U, this->log_header_write_.voted_for_);
-    this->protocol->on_log_header_sync(this->now);
+    this->log_header_write_.callback_(this->now);
     BOOST_CHECK(!this->protocol->log_header_sync_required());
     BOOST_CHECK_EQUAL(1U, this->protocol->current_term());
     BOOST_CHECK_EQUAL(this->initial_cluster_time, this->protocol->cluster_time());
@@ -1479,7 +1473,7 @@ public:
     BOOST_CHECK_EQUAL(0U, this->comm.q.size());
     BOOST_CHECK(this->log_header_write_.empty());
 
-    this->protocol->on_log_header_sync(this->now);
+    this->log_header_write_.callback_(this->now);
     BOOST_CHECK(!this->protocol->log_header_sync_required());
     BOOST_CHECK_EQUAL(1U, this->protocol->current_term());
     BOOST_CHECK_EQUAL(this->initial_cluster_time, this->protocol->cluster_time());
@@ -1504,7 +1498,7 @@ public:
     BOOST_CHECK_EQUAL(2U, this->log_header_write_.voted_for_);
     this->log_header_write_.reset();
 
-    this->protocol->on_log_header_sync(this->now);
+    this->log_header_write_.callback_(this->now);
     BOOST_CHECK(!this->protocol->log_header_sync_required());
     BOOST_CHECK_EQUAL(2U, this->protocol->current_term());
     BOOST_CHECK_EQUAL(this->initial_cluster_time, this->protocol->cluster_time());
@@ -1551,7 +1545,7 @@ public:
     BOOST_CHECK_EQUAL(3U, this->log_header_write_.current_term_);
     BOOST_CHECK_EQUAL(std::numeric_limits<uint64_t>::max(), this->log_header_write_.voted_for_);
     this->log_header_write_.reset();
-    this->protocol->on_log_header_sync(this->now);
+    this->log_header_write_.callback_(this->now);
     BOOST_CHECK(!this->protocol->log_header_sync_required());
     BOOST_CHECK_EQUAL(3U, this->protocol->current_term());
     BOOST_CHECK_EQUAL(1003U, this->protocol->cluster_time());
@@ -1593,7 +1587,7 @@ public:
     BOOST_CHECK_EQUAL(0U, this->comm.q.size());
     BOOST_CHECK(this->log_header_write_.empty());
   
-    this->protocol->on_log_header_sync(this->now);
+    this->log_header_write_.callback_(this->now);
     BOOST_CHECK(!this->protocol->log_header_sync_required());
     BOOST_CHECK_EQUAL(3U, this->protocol->current_term());
     BOOST_CHECK_EQUAL(2000U, this->protocol->cluster_time());
@@ -1621,7 +1615,11 @@ public:
     BOOST_CHECK(this->log_header_write_.empty());
   }
 
-  void AppendEntriesTruncateUncommitted()
+  void CreateUncommittedEntriesThenTruncate(uint64_t & _term,
+                                            uint64_t & _cluster_time,
+                                            uint64_t & _commit_index,
+                                            uint64_t & _log_begin,
+                                            uint64_t & _log_end)
   {
     BOOST_CHECK_EQUAL(0U, this->comm.q.size());
     // Append 3 committed entries at each of term 1 and 2, 3 uncommitted entries at term 3
@@ -1644,7 +1642,7 @@ public:
         if (term != current_term) {
           BOOST_CHECK_EQUAL(this->initial_cluster_time, this->protocol->cluster_time());
           BOOST_CHECK(this->protocol->log_header_sync_required());
-          this->protocol->on_log_header_sync(this->now);
+          this->log_header_write_.callback_(this->now);
         }
         BOOST_CHECK(!this->protocol->log_header_sync_required());
         BOOST_CHECK_EQUAL(term, this->protocol->current_term());
@@ -1681,21 +1679,267 @@ public:
       }
     }
     this->protocol->on_append_entry_request(bld.finish(), this->now);
-    uint64_t term=10;
+
+    _term = 10;
+    _cluster_time = 7823U;
+    _commit_index = 9U;
+    _log_begin = 6U;
+    _log_end = 9U;
+  }
+
+  void AppendEntriesTruncateUncommitted()
+  {
+    uint64_t term, cluster_time, commit_index, log_begin, log_end;
+    CreateUncommittedEntriesThenTruncate(term, cluster_time, commit_index, log_begin, log_end);
+    
+    BOOST_CHECK_EQUAL(this->protocol->log_index_end(), 9U);
+    BOOST_CHECK(!this->protocol->log_truncate_suffix_required());
     BOOST_CHECK_EQUAL(this->initial_cluster_time, this->protocol->cluster_time());
     BOOST_CHECK(this->protocol->log_header_sync_required());
-    this->protocol->on_log_header_sync(this->now);
+    this->log_header_write_.callback_(this->now);
+    BOOST_CHECK(this->protocol->log_truncate_suffix_required());
+    this->log_header_write_.truncate_suffix_completion_(this->now);
+    BOOST_CHECK(!this->protocol->log_truncate_suffix_required());
     this->protocol->on_log_sync(9U, this->now);
     BOOST_CHECK_EQUAL(term, this->protocol->current_term());
-    BOOST_CHECK_EQUAL(7823U, this->protocol->cluster_time());
-    BOOST_CHECK_EQUAL(9U, this->protocol->commit_index());
+    BOOST_CHECK_EQUAL(cluster_time, this->protocol->cluster_time());
+    BOOST_CHECK_EQUAL(commit_index, this->protocol->commit_index());
     BOOST_CHECK_EQUAL(raft_type::FOLLOWER, this->protocol->get_state());
     BOOST_REQUIRE_EQUAL(1U, this->comm.q.size());
     BOOST_CHECK_EQUAL(0U, append_entry_response_traits::recipient_id(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
     BOOST_CHECK_EQUAL(term, append_entry_response_traits::term_number(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
     BOOST_CHECK_EQUAL(term, append_entry_response_traits::request_term_number(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
-    BOOST_CHECK_EQUAL(6U, append_entry_response_traits::index_begin(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
-    BOOST_CHECK_EQUAL(9U, append_entry_response_traits::index_end(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    BOOST_CHECK_EQUAL(log_begin, append_entry_response_traits::index_begin(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    BOOST_CHECK_EQUAL(log_end, append_entry_response_traits::index_end(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    BOOST_CHECK(append_entry_response_traits::success(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    this->comm.q.pop_back();
+  }
+  
+  void AppendEntriesTruncateUncommittedLoseContactWithLeaderDuringTruncate()
+  {
+    uint64_t term, cluster_time, commit_index, log_begin, log_end;
+    CreateUncommittedEntriesThenTruncate(term, cluster_time, commit_index, log_begin, log_end);
+    
+    BOOST_CHECK(!this->protocol->log_truncate_suffix_required());
+    BOOST_CHECK_EQUAL(this->initial_cluster_time, this->protocol->cluster_time());
+    BOOST_CHECK(this->protocol->log_header_sync_required());
+    this->log_header_write_.callback_(this->now);
+    BOOST_CHECK(this->protocol->log_truncate_suffix_required());
+
+    // Run timer then we should become CANDIDATE
+    this->now += std::chrono::milliseconds(500);
+    this->protocol->on_timer(this->now);
+
+    BOOST_CHECK(this->protocol->log_header_sync_required());
+
+    // Complete the log suffix and we should get a response that shows
+    // the additional entries were not appended.
+    this->log_header_write_.truncate_suffix_completion_(this->now);
+    BOOST_CHECK(!this->protocol->log_truncate_suffix_required());
+    BOOST_CHECK_EQUAL(term+1U, this->protocol->current_term());
+    BOOST_CHECK_EQUAL(cluster_time, this->protocol->cluster_time());
+    BOOST_CHECK_EQUAL(log_begin, this->protocol->commit_index());
+    BOOST_CHECK_EQUAL(raft_type::CANDIDATE, this->protocol->get_state());
+    BOOST_REQUIRE_EQUAL(1U, this->comm.q.size());
+    BOOST_CHECK_EQUAL(0U, append_entry_response_traits::recipient_id(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    BOOST_CHECK_EQUAL(this->protocol->current_term(), append_entry_response_traits::term_number(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    BOOST_CHECK_EQUAL(term, append_entry_response_traits::request_term_number(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    BOOST_CHECK_EQUAL(log_begin, append_entry_response_traits::index_begin(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    BOOST_CHECK_EQUAL(log_begin, append_entry_response_traits::index_end(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    BOOST_CHECK(!append_entry_response_traits::success(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    this->comm.q.pop_back();
+  }
+  
+  void AppendEntriesTruncateUncommittedBecomeLeaderDuringTruncate()
+  {
+    uint64_t term, cluster_time, commit_index, log_begin, log_end;
+    CreateUncommittedEntriesThenTruncate(term, cluster_time, commit_index, log_begin, log_end);
+    
+    BOOST_CHECK(!this->protocol->log_truncate_suffix_required());
+    BOOST_CHECK_EQUAL(this->initial_cluster_time, this->protocol->cluster_time());
+    BOOST_CHECK(this->protocol->log_header_sync_required());
+    this->log_header_write_.callback_(this->now);
+    BOOST_CHECK(this->protocol->log_truncate_suffix_required());
+
+    // Run timer then we should become CANDIDATE
+    this->now += std::chrono::milliseconds(500);
+    this->protocol->on_timer(this->now);
+
+
+    // Header sync so send vote_requests
+    BOOST_CHECK(this->protocol->log_header_sync_required());
+    BOOST_CHECK_EQUAL(term+1, this->log_header_write_.current_term_);
+    BOOST_CHECK_EQUAL(0U, this->log_header_write_.voted_for_);
+    this->log_header_write_.reset();
+    this->log_header_write_.callback_(this->now);
+    BOOST_CHECK(!this->protocol->log_header_sync_required());
+    BOOST_CHECK_EQUAL(this->num_known_peers()-1, this->comm.q.size());
+    BOOST_CHECK(this->log_header_write_.empty());
+    while(this->comm.q.size() > 0) {
+      this->comm.q.pop_back();
+    }
+    for(uint64_t p=1; p!=this->num_known_peers(); ++p) {
+      auto vote_response_msg = vote_response_builder().peer_id(p).term_number(term+1).request_term_number(term+1).granted(true).finish();
+      this->protocol->on_vote_response(std::move(vote_response_msg), this->now);
+    }
+    BOOST_CHECK_EQUAL(raft_type::LEADER, this->protocol->get_state());
+
+    // Log is still being truncated so we can't send noop yet.
+    BOOST_CHECK_EQUAL(0, this->comm.q.size());
+
+    // Attempt to append and replicate a log entry will return RETRY
+    // while the truncate is outstanding
+    auto command_resp = this->protocol->on_command(std::make_pair(raft::slice(), raft::util::call_on_delete()), this->now);
+    BOOST_CHECK(messages_type::client_result_retry() == std::get<0>(command_resp));
+
+    // Complete the log suffix and we should get a response that shows
+    // the additional entries were not appended, plus we should also get NOOP
+    // to all peers letting them know leadership has been taken
+    this->log_header_write_.truncate_suffix_completion_(this->now);
+    BOOST_CHECK(!this->protocol->log_truncate_suffix_required());
+    BOOST_CHECK_EQUAL(term+1U, this->protocol->current_term());
+    BOOST_CHECK(this->initial_cluster_time < this->protocol->cluster_time());
+    BOOST_CHECK_EQUAL(log_begin, this->protocol->commit_index());
+    BOOST_CHECK_EQUAL(raft_type::LEADER, this->protocol->get_state());
+    BOOST_REQUIRE_EQUAL(this->num_known_peers(), this->comm.q.size());
+    for(uint64_t p=1; p!=this->num_known_peers(); ++p) {
+      BOOST_CHECK(log_entry_traits::is_noop(&append_entry_request_traits::get_entry(boost::get<append_entry_request_arg_type>(this->comm.q.back()), 0)));
+      // if (respond_to_noop) {
+        auto resp = append_entry_response_builder().recipient_id(p).term_number(term+1).request_term_number(term+1).index_begin(0).index_end(append_entry_request_traits::log_index_begin(boost::get<append_entry_request_arg_type>(this->comm.q.back()))+1).success(true).finish();
+        this->protocol->on_append_entry_response(std::move(resp), this->now);
+      // }
+      this->comm.q.pop_back();
+    }
+    // Response here doesn't include the 3 additional log entries from the message that forced the truncate,
+    // but it does account for the NOOP that we just sent
+    BOOST_CHECK_EQUAL(0U, append_entry_response_traits::recipient_id(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    BOOST_CHECK_EQUAL(this->protocol->current_term(), append_entry_response_traits::term_number(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    BOOST_CHECK_EQUAL(term, append_entry_response_traits::request_term_number(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    BOOST_CHECK_EQUAL(log_begin+1, append_entry_response_traits::index_begin(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    BOOST_CHECK_EQUAL(log_begin+1, append_entry_response_traits::index_end(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    BOOST_CHECK(!append_entry_response_traits::success(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    this->comm.q.pop_back();
+  }
+  
+  void AppendEntriesTruncateUncommittedAdditionalEntriesDuringTruncate()
+  {
+    uint64_t term, cluster_time, commit_index, log_begin, log_end;
+    CreateUncommittedEntriesThenTruncate(term, cluster_time, commit_index, log_begin, log_end);
+    
+    BOOST_CHECK(!this->protocol->log_truncate_suffix_required());
+    BOOST_CHECK_EQUAL(this->initial_cluster_time, this->protocol->cluster_time());
+    BOOST_CHECK(this->protocol->log_header_sync_required());
+    this->log_header_write_.callback_(this->now);
+    BOOST_CHECK(this->protocol->log_truncate_suffix_required());
+
+    {
+      append_entry_request_builder bld;
+      bld.recipient_id(0).term_number(term).leader_id(2).log_index_begin(log_end).previous_log_term(4).leader_commit_index_end(commit_index);
+      bld.entry(log_entry_builder().term(term).cluster_time(cluster_time).data("1").finish());
+      this->protocol->on_append_entry_request(bld.finish(), this->now);
+    }
+    BOOST_CHECK(!this->protocol->log_header_sync_required());
+
+    // Complete the log suffix and we should get a response that shows
+    // the new entries appended
+    this->log_header_write_.truncate_suffix_completion_(this->now);
+    BOOST_CHECK(!this->protocol->log_truncate_suffix_required());
+    BOOST_REQUIRE_EQUAL(0U, this->comm.q.size());
+    this->protocol->on_log_sync(log_end, this->now);
+    BOOST_CHECK_EQUAL(term, this->protocol->current_term());
+    BOOST_CHECK_EQUAL(cluster_time, this->protocol->cluster_time());
+    BOOST_CHECK_EQUAL(commit_index, this->protocol->commit_index());
+    BOOST_CHECK_EQUAL(raft_type::FOLLOWER, this->protocol->get_state());
+    BOOST_REQUIRE_EQUAL(1U, this->comm.q.size());
+    BOOST_CHECK_EQUAL(0U, append_entry_response_traits::recipient_id(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    BOOST_CHECK_EQUAL(term, append_entry_response_traits::term_number(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    BOOST_CHECK_EQUAL(term, append_entry_response_traits::request_term_number(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    BOOST_CHECK_EQUAL(log_begin, append_entry_response_traits::index_begin(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    BOOST_CHECK_EQUAL(log_end, append_entry_response_traits::index_end(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    BOOST_CHECK(append_entry_response_traits::success(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    this->comm.q.pop_back();
+    this->protocol->on_log_sync(log_end+1, this->now);
+    BOOST_CHECK_EQUAL(term, this->protocol->current_term());
+    BOOST_CHECK_EQUAL(cluster_time, this->protocol->cluster_time());
+    BOOST_CHECK_EQUAL(commit_index, this->protocol->commit_index());
+    BOOST_CHECK_EQUAL(raft_type::FOLLOWER, this->protocol->get_state());
+    BOOST_REQUIRE_EQUAL(1U, this->comm.q.size());
+    BOOST_CHECK_EQUAL(0U, append_entry_response_traits::recipient_id(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    BOOST_CHECK_EQUAL(term, append_entry_response_traits::term_number(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    BOOST_CHECK_EQUAL(term, append_entry_response_traits::request_term_number(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    BOOST_CHECK_EQUAL(log_end, append_entry_response_traits::index_begin(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    BOOST_CHECK_EQUAL(log_end+1, append_entry_response_traits::index_end(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    BOOST_CHECK(append_entry_response_traits::success(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    this->comm.q.pop_back();
+  }
+  
+  void AppendEntriesTruncateUncommittedNewTermDuringTruncate()
+  {
+    uint64_t term, cluster_time, commit_index, log_begin, log_end;
+    CreateUncommittedEntriesThenTruncate(term, cluster_time, commit_index, log_begin, log_end);
+    
+    BOOST_CHECK_EQUAL(log_begin, this->protocol->commit_index());
+    BOOST_CHECK_EQUAL(this->protocol->log_index_end(), 9U);
+    BOOST_CHECK(!this->protocol->log_truncate_suffix_required());
+    BOOST_CHECK_EQUAL(this->initial_cluster_time, this->protocol->cluster_time());
+    BOOST_CHECK(this->protocol->log_header_sync_required());
+    this->log_header_write_.callback_(this->now);
+    BOOST_CHECK(this->protocol->log_truncate_suffix_required());
+
+    // Now send an append entries from a new term
+    {
+      append_entry_request_builder bld;
+      bld.recipient_id(0).term_number(term+1).leader_id(3).log_index_begin(0).previous_log_term(0).leader_commit_index_end(commit_index);
+      std::array<uint64_t,3> terms = {1,2,4};
+      std::array<uint64_t,9> previous_log_term = { 0,1,1,1,2,2,2,4,4 };
+      for(auto log_term : terms) {
+        for(std::size_t i=0; i<3; ++i) {
+          bld.entry(log_entry_builder().term(log_term).cluster_time(cluster_time).data("1").finish());
+        }
+      }
+      bld.entry(log_entry_builder().term(term).cluster_time(cluster_time).data("1").finish());
+      this->protocol->on_append_entry_request(bld.finish(), this->now);
+    }
+    BOOST_CHECK(this->protocol->log_header_sync_required());
+
+    // Now sync the header before the truncate completes; this cannot append
+    // to the log yet because the truncate is in progress.
+    this->log_header_write_.callback_(this->now);
+    BOOST_CHECK(!this->protocol->log_header_sync_required());
+
+    // This check relies on the fact that we truncate the suffix in memory prior to completing
+    // This behavior could change without breaking anything
+    BOOST_CHECK_EQUAL(this->protocol->log_index_end(), 6U);
+    // Complete the log suffix and we should get an response that shows
+    // the additional entries were not appended.
+    BOOST_CHECK_EQUAL(log_begin, this->protocol->commit_index());
+    this->log_header_write_.truncate_suffix_completion_(this->now);
+    BOOST_CHECK(!this->protocol->log_truncate_suffix_required());
+    BOOST_REQUIRE_EQUAL(1U, this->comm.q.size());
+    BOOST_CHECK_EQUAL(0U, append_entry_response_traits::recipient_id(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    BOOST_CHECK_EQUAL(this->protocol->current_term(), append_entry_response_traits::term_number(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    BOOST_CHECK_EQUAL(term, append_entry_response_traits::request_term_number(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    BOOST_CHECK_EQUAL(log_begin, append_entry_response_traits::index_begin(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    BOOST_CHECK_EQUAL(log_begin, append_entry_response_traits::index_end(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    BOOST_CHECK(!append_entry_response_traits::success(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    this->comm.q.pop_back();
+
+    // The completed truncate should process the new message and append new entries in memory.   Only log sync for response
+    // should be required
+    BOOST_CHECK_EQUAL(term+1U, this->protocol->current_term());
+    BOOST_CHECK_EQUAL(cluster_time, this->protocol->cluster_time());
+    BOOST_CHECK_EQUAL(commit_index, this->protocol->commit_index());
+    BOOST_CHECK_EQUAL(raft_type::FOLLOWER, this->protocol->get_state());
+    BOOST_CHECK_EQUAL(this->protocol->log_index_end(), 10U);
+    BOOST_CHECK_EQUAL(0U, this->comm.q.size());
+
+    this->protocol->on_log_sync(10U, this->now);
+    BOOST_REQUIRE_EQUAL(1U, this->comm.q.size());
+    BOOST_CHECK_EQUAL(0U, append_entry_response_traits::recipient_id(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    BOOST_CHECK_EQUAL(term+1, append_entry_response_traits::term_number(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    BOOST_CHECK_EQUAL(term+1, append_entry_response_traits::request_term_number(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    BOOST_CHECK_EQUAL(log_begin, append_entry_response_traits::index_begin(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+    BOOST_CHECK_EQUAL(10U, append_entry_response_traits::index_end(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
     BOOST_CHECK(append_entry_response_traits::success(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
     this->comm.q.pop_back();
   }
@@ -1731,7 +1975,7 @@ public:
     }
     BOOST_CHECK_EQUAL(this->initial_cluster_time, this->protocol->cluster_time());
     BOOST_CHECK(this->protocol->log_header_sync_required());
-    this->protocol->on_log_header_sync();
+    this->log_header_write_.callback_(this->now);
     BOOST_CHECK(!this->protocol->log_header_sync_required());
     BOOST_CHECK_EQUAL(1U, this->protocol->current_term());
     BOOST_CHECK_EQUAL(7823U, this->protocol->cluster_time());
@@ -1766,7 +2010,7 @@ public:
     }
     BOOST_CHECK_EQUAL(this->initial_cluster_time, this->protocol->cluster_time());
     BOOST_CHECK(this->protocol->log_header_sync_required());
-    this->protocol->on_log_header_sync(this->now);
+    this->log_header_write_.callback_(this->now);
     BOOST_CHECK(!this->protocol->log_header_sync_required());
     BOOST_CHECK_EQUAL(term, this->protocol->current_term());
     BOOST_CHECK_EQUAL(cluster_time, this->protocol->cluster_time());
@@ -1794,7 +2038,7 @@ public:
     BOOST_CHECK_EQUAL(test_raft_type::CANDIDATE, this->protocol->get_state());
     BOOST_CHECK(this->protocol->log_header_sync_required());
     this->now += std::chrono::milliseconds(500);
-    this->protocol->on_log_header_sync(this->now);
+    this->log_header_write_.callback_(this->now);
     BOOST_CHECK(!this->protocol->log_header_sync_required());
     BOOST_CHECK_EQUAL(test_raft_type::CANDIDATE, this->protocol->get_state());
     
@@ -1820,6 +2064,10 @@ public:
     BOOST_CHECK_EQUAL(cluster_time, this->protocol->cluster_time());
     // No header sync necessary because term didn't change
     BOOST_CHECK(!this->protocol->log_header_sync_required());
+    // Must truncate the log entry from the "original" leader
+    BOOST_CHECK(this->protocol->log_truncate_suffix_required());
+    this->log_header_write_.truncate_suffix_completion_(this->now);
+    BOOST_CHECK(!this->protocol->log_truncate_suffix_required());
     BOOST_CHECK_EQUAL(term, this->protocol->current_term());
     BOOST_CHECK_EQUAL(cluster_time, this->protocol->cluster_time());
     BOOST_CHECK_EQUAL(raft_type::FOLLOWER, this->protocol->get_state());
@@ -1852,7 +2100,7 @@ public:
     }
     BOOST_CHECK_EQUAL(this->initial_cluster_time, this->protocol->cluster_time());
     BOOST_CHECK(this->protocol->log_header_sync_required());
-    this->protocol->on_log_header_sync(this->now);
+    this->log_header_write_.callback_(this->now);
     BOOST_CHECK(!this->protocol->log_header_sync_required());
     BOOST_CHECK_EQUAL(term, this->protocol->current_term());
     BOOST_CHECK_EQUAL(cluster_time, this->protocol->cluster_time());
@@ -1883,8 +2131,12 @@ public:
     }
     BOOST_CHECK_EQUAL(cluster_time, this->protocol->cluster_time());
     BOOST_CHECK(this->protocol->log_header_sync_required());
-    this->protocol->on_log_header_sync(this->now);
+    this->log_header_write_.callback_(this->now);
     BOOST_CHECK(!this->protocol->log_header_sync_required());
+    // Must truncate the log entry from the "original" leader
+    BOOST_CHECK(this->protocol->log_truncate_suffix_required());
+    this->log_header_write_.truncate_suffix_completion_(this->now);
+    BOOST_CHECK(!this->protocol->log_truncate_suffix_required());
     BOOST_CHECK_EQUAL(term, this->protocol->current_term());
     BOOST_CHECK_EQUAL(cluster_time, this->protocol->cluster_time());
     BOOST_CHECK_EQUAL(raft_type::FOLLOWER, this->protocol->get_state());
@@ -1932,7 +2184,7 @@ public:
     BOOST_CHECK_EQUAL(0U, this->comm.q.size());
     BOOST_CHECK_EQUAL(0U, this->store.completion_queue().size());
 
-    this->protocol->on_log_header_sync(this->now);
+    this->log_header_write_.callback_(this->now);
     BOOST_CHECK(!this->protocol->log_header_sync_required());
     BOOST_CHECK_EQUAL(1U, this->protocol->current_term());
     BOOST_CHECK_EQUAL(this->initial_cluster_time, this->protocol->cluster_time());
@@ -1950,6 +2202,10 @@ public:
       this->store.completion_queue().front()();
       BOOST_REQUIRE_EQUAL(0U, this->comm.q.size());
       this->store.completion_queue().pop_front();
+      // Complete log clear
+      BOOST_CHECK(this->protocol->set_checkpoint_header_log_clear_required());
+      this->log_header_write_.callback_(this->now);
+      BOOST_CHECK(!this->protocol->set_checkpoint_header_log_clear_required());
       // Now loading the one byte checkpoint in one read
       BOOST_REQUIRE_EQUAL(1U, this->store.completion_queue().size());
       this->store.completion_queue().front()();
@@ -1957,6 +2213,10 @@ public:
       this->store.completion_queue().pop_front();
       BOOST_REQUIRE_EQUAL(0U, this->store.completion_queue().size());
     } else {
+      // Complete log clear
+      BOOST_CHECK(this->protocol->set_checkpoint_header_log_clear_required());
+      this->log_header_write_.callback_(this->now);
+      BOOST_CHECK(!this->protocol->set_checkpoint_header_log_clear_required());
       BOOST_REQUIRE_EQUAL(1U, this->comm.q.size());
       BOOST_CHECK_EQUAL(0U, this->store.completion_queue().size());
     }
@@ -2096,7 +2356,7 @@ public:
     BOOST_CHECK_EQUAL(raft_type::FOLLOWER, this->protocol->get_state());
     BOOST_CHECK_EQUAL(0U, this->comm.q.size());
     BOOST_TEST(0 == this->checkpoint_load_state.size());    
-    this->protocol->on_log_header_sync(this->now);
+    this->log_header_write_.callback_(this->now);
     BOOST_CHECK(!this->protocol->log_header_sync_required());
     BOOST_CHECK_EQUAL(1U, this->protocol->current_term());
     BOOST_CHECK_EQUAL(this->initial_cluster_time, this->protocol->cluster_time());
@@ -2119,6 +2379,10 @@ public:
       // Will be waiting on checkpoint file to be synced now
       BOOST_CHECK_EQUAL(1U, this->store.completion_queue().size());
     } else {
+      // Complete log clear
+      BOOST_CHECK(this->protocol->set_checkpoint_header_log_clear_required());
+      this->log_header_write_.callback_(this->now);
+      BOOST_CHECK(!this->protocol->set_checkpoint_header_log_clear_required());
       // If synchronous then the both chunks will have been written, synced
       // and committed (including loading the chckpoint).
       BOOST_TEST(2 == this->checkpoint_load_state.size());    
@@ -2131,10 +2395,14 @@ public:
     this->comm.q.pop_back();
 
     if (this->store.asynchronous()) {
-      // One operation to sync then loading checkpoint of size 2 is done in 1 async read
+      // One operation to sync, complete log clear then loading checkpoint of size 2 is done in 1 async read
       BOOST_REQUIRE_EQUAL(1U, this->store.completion_queue().size());
       this->store.completion_queue().front()();
       this->store.completion_queue().pop_front();
+      // Complete log clear
+      BOOST_CHECK(this->protocol->set_checkpoint_header_log_clear_required());
+      this->log_header_write_.callback_(this->now);
+      BOOST_CHECK(!this->protocol->set_checkpoint_header_log_clear_required());
       BOOST_REQUIRE_EQUAL(1U, this->store.completion_queue().size());
       this->store.completion_queue().front()();
       this->store.completion_queue().pop_front();
@@ -2192,7 +2460,7 @@ public:
     BOOST_CHECK_EQUAL(0U, this->comm.q.size());
     BOOST_CHECK_EQUAL(0U, this->store.completion_queue().size());
 
-    this->protocol->on_log_header_sync(this->now);
+    this->log_header_write_.callback_(this->now);
     BOOST_CHECK(!this->protocol->log_header_sync_required());
     BOOST_CHECK_EQUAL(term, this->protocol->current_term());
     BOOST_CHECK_EQUAL(this->initial_cluster_time, this->protocol->cluster_time());
@@ -2208,7 +2476,7 @@ public:
     // Bump the term with a vote request
     term += 1;
     auto expected_vote = term < this->protocol->current_term() || !this->protocol->candidate_log_more_complete(0, 0) ?
-      raft_type::INVALID_PEER_ID() : 1U;
+      raft::INVALID_PEER_ID : 1U;
     auto msg = vote_request_builder().recipient_id(0).term_number(term).candidate_id(1).log_index_end(0).last_log_term(0).finish();
     this->protocol->on_vote_request(std::move(msg), this->now);
     BOOST_CHECK(this->protocol->log_header_sync_required());
@@ -2232,7 +2500,7 @@ public:
 
     // Finish up with the vote response
     this->log_header_write_.reset();
-    this->protocol->on_log_header_sync(this->now);
+    this->log_header_write_.callback_(this->now);
     BOOST_CHECK(!this->protocol->log_header_sync_required());
     BOOST_CHECK_EQUAL(term, this->protocol->current_term());
     BOOST_CHECK_EQUAL(this->initial_cluster_time, this->protocol->cluster_time());
@@ -2316,7 +2584,7 @@ public:
     BOOST_CHECK_EQUAL(0U, this->store.completion_queue().size());
 
     // Log header sync initiates write of checkpoint chunk
-    this->protocol->on_log_header_sync(this->now);
+    this->log_header_write_.callback_(this->now);
     BOOST_CHECK(!this->protocol->log_header_sync_required());
     BOOST_CHECK_EQUAL(term, this->protocol->current_term());
     BOOST_CHECK_EQUAL(this->initial_cluster_time, this->protocol->cluster_time());
@@ -2327,7 +2595,7 @@ public:
     // While the write is pending bump the term with a vote request
     term += 1;
     auto expected_vote = term < this->protocol->current_term() || !this->protocol->candidate_log_more_complete(0, 0) ?
-      raft_type::INVALID_PEER_ID() : 1U;
+      raft::INVALID_PEER_ID : 1U;
     auto msg = vote_request_builder().recipient_id(0).term_number(term).candidate_id(1).log_index_end(0).last_log_term(0).finish();
     this->protocol->on_vote_request(std::move(msg), this->now);
     BOOST_CHECK(this->protocol->log_header_sync_required());
@@ -2346,7 +2614,7 @@ public:
 
     // Finish up with the vote response
     this->log_header_write_.reset();
-    this->protocol->on_log_header_sync(this->now);
+    this->log_header_write_.callback_(this->now);
     BOOST_CHECK(!this->protocol->log_header_sync_required());
     BOOST_CHECK_EQUAL(term, this->protocol->current_term());
     BOOST_CHECK_EQUAL(this->initial_cluster_time, this->protocol->cluster_time());
@@ -2951,7 +3219,7 @@ public:
     BOOST_CHECK_EQUAL(this->initial_cluster_time, this->protocol->cluster_time());
     BOOST_CHECK_EQUAL(raft_type::FOLLOWER, this->protocol->get_state());
     BOOST_CHECK_EQUAL(0U, this->comm.q.size());
-    this->protocol->on_log_header_sync(this->now);
+    this->log_header_write_.callback_(this->now);
 
     // Send unexpected response; this should be happily ignored
     resp = append_checkpoint_chunk_response_builder().recipient_id(2).term_number(2U).request_term_number(1U).bytes_stored(2U).finish();
@@ -3411,8 +3679,12 @@ public:
     this->protocol->on_append_entry_request(std::move(msg), this->now);
     BOOST_CHECK_EQUAL(raft_type::FOLLOWER, this->protocol->get_state());
     BOOST_CHECK(this->protocol->log_header_sync_required());
-    this->protocol->on_log_header_sync(this->now);
+    this->log_header_write_.callback_(this->now);
     BOOST_CHECK(!this->protocol->log_header_sync_required());
+    // Must truncate the log entry containing the transitional configuration
+    BOOST_CHECK(this->protocol->log_truncate_suffix_required());
+    this->log_header_write_.truncate_suffix_completion_(this->now);
+    BOOST_CHECK(!this->protocol->log_truncate_suffix_required());
     BOOST_REQUIRE(0U < this->c.configuration_responses.size());
     BOOST_CHECK_EQUAL(raft::native::FAIL, this->c.configuration_responses.front().result);
     BOOST_CHECK(this->cm->configuration().is_stable());
@@ -3448,10 +3720,171 @@ public:
     this->protocol->on_append_entry_request(std::move(msg), this->now);
     BOOST_CHECK_EQUAL(raft_type::FOLLOWER, this->protocol->get_state());
     BOOST_CHECK(this->protocol->log_header_sync_required());
-    this->protocol->on_log_header_sync(this->now);
+    this->log_header_write_.callback_(this->now);
     BOOST_CHECK(!this->protocol->log_header_sync_required());
     BOOST_REQUIRE(0U < this->c.configuration_responses.size());
     BOOST_CHECK_EQUAL(raft::native::SUCCESS, this->c.configuration_responses.front().result);
+  }
+
+  void JointConsensusDeleteCurrentLeader()
+  {
+    uint64_t term=1;
+    this->make_leader(1);
+    BOOST_CHECK(this->cm->configuration().is_stable());
+    {
+      set_configuration_request_builder bld;
+      // New config drops server 0 and keeps [1,5)
+      this->add_servers(bld.old_id(0).new_configuration(), 1, 5);
+      auto req = bld.finish();
+      BOOST_CHECK_EQUAL(4U, simple_configuration_description_traits::size(&set_configuration_request_traits::new_configuration(req)));
+      this->protocol->on_set_configuration(this->c, std::move(req), this->now);
+      BOOST_CHECK_EQUAL(5U, this->num_known_peers());
+    }
+    BOOST_CHECK(this->cm->configuration().is_staging());
+    BOOST_CHECK(this->cm->configuration().staging_servers_caught_up());
+    this->protocol->on_timer(this->now);
+    BOOST_CHECK(this->cm->configuration().is_transitional());
+    {
+      auto & le(this->l.entry(this->l.index_end()-1));
+      BOOST_CHECK(log_entry_traits::is_configuration(&le));
+      BOOST_CHECK_EQUAL(5U, simple_configuration_description_traits::size(&configuration_description_traits::from(&log_entry_traits::configuration(&le))));
+      BOOST_CHECK_EQUAL(4U, simple_configuration_description_traits::size(&configuration_description_traits::to(&log_entry_traits::configuration(&le))));
+    }
+    BOOST_REQUIRE_EQUAL(4U, this->comm.q.size());
+    for(std::size_t i=0; i<4; ++i) {
+      BOOST_CHECK_EQUAL(i+1, append_entry_request_traits::recipient_id(boost::get<append_entry_request_arg_type>(this->comm.q.back())));
+      BOOST_CHECK_EQUAL(0U, append_entry_request_traits::leader_id(boost::get<append_entry_request_arg_type>(this->comm.q.back())));
+      BOOST_CHECK_EQUAL(1U, append_entry_request_traits::term_number(boost::get<append_entry_request_arg_type>(this->comm.q.back())));
+      BOOST_CHECK_EQUAL(1U, append_entry_request_traits::log_index_begin(boost::get<append_entry_request_arg_type>(this->comm.q.back())));
+      BOOST_CHECK_EQUAL(1U, append_entry_request_traits::previous_log_term(boost::get<append_entry_request_arg_type>(this->comm.q.back())));
+      BOOST_CHECK_EQUAL(1U, append_entry_request_traits::leader_commit_index_end(boost::get<append_entry_request_arg_type>(this->comm.q.back())));
+      BOOST_CHECK_EQUAL(1U, append_entry_request_traits::num_entries(boost::get<append_entry_request_arg_type>(this->comm.q.back())));
+      auto resp = append_entry_response_builder().recipient_id(i+1).term_number(term).request_term_number(term).index_begin(1).index_end(2).success(true).finish();
+      this->protocol->on_append_entry_response(std::move(resp), this->now);
+      this->comm.q.pop_back();
+    }
+    BOOST_CHECK(this->cm->configuration().is_stable());
+    {
+      auto & le(this->l.entry(this->l.index_end()-1));
+      BOOST_CHECK(log_entry_traits::is_configuration(&le));
+      BOOST_CHECK_EQUAL(4U, simple_configuration_description_traits::size(&configuration_description_traits::from(&log_entry_traits::configuration(&le))));
+      BOOST_CHECK_EQUAL(0U, simple_configuration_description_traits::size(&configuration_description_traits::to(&log_entry_traits::configuration(&le))));
+    }
+    BOOST_CHECK(!this->protocol->log_header_sync_required());
+    this->protocol->on_timer(this->now);
+    BOOST_REQUIRE_EQUAL(4U, this->comm.q.size());
+    for(std::size_t i=0; i<4; ++i) {
+      BOOST_CHECK_EQUAL(i+1, append_entry_request_traits::recipient_id(boost::get<append_entry_request_arg_type>(this->comm.q.back())));
+      BOOST_CHECK_EQUAL(0U, append_entry_request_traits::leader_id(boost::get<append_entry_request_arg_type>(this->comm.q.back())));
+      BOOST_CHECK_EQUAL(1U, append_entry_request_traits::term_number(boost::get<append_entry_request_arg_type>(this->comm.q.back())));
+      BOOST_CHECK_EQUAL(2U, append_entry_request_traits::log_index_begin(boost::get<append_entry_request_arg_type>(this->comm.q.back())));
+      BOOST_CHECK_EQUAL(1U, append_entry_request_traits::previous_log_term(boost::get<append_entry_request_arg_type>(this->comm.q.back())));
+      BOOST_CHECK_EQUAL(2U, append_entry_request_traits::leader_commit_index_end(boost::get<append_entry_request_arg_type>(this->comm.q.back())));
+      BOOST_CHECK_EQUAL(1U, append_entry_request_traits::num_entries(boost::get<append_entry_request_arg_type>(this->comm.q.back())));
+      auto resp = append_entry_response_builder().recipient_id(i+1).term_number(term).request_term_number(term).index_begin(2).index_end(3).success(true).finish();
+      this->protocol->on_append_entry_response(std::move(resp), this->now);
+      this->comm.q.pop_back();
+    }
+    BOOST_CHECK_EQUAL(test_raft_type::FOLLOWER, this->protocol->get_state());
+    BOOST_CHECK(this->protocol->log_header_sync_required());
+    this->log_header_write_.callback_(this->now);
+    BOOST_CHECK(!this->protocol->log_header_sync_required());
+    this->now += std::chrono::minutes(1);
+    this->protocol->on_timer(this->now);
+    BOOST_CHECK_EQUAL(test_raft_type::FOLLOWER, this->protocol->get_state());
+  }
+  
+  void JointConsensusDeleteCurrentLeaderFromFollower()
+  {
+    uint64_t term=1;
+    this->become_follower_with_vote_request(term, 0, 0, 4);
+    
+    BOOST_CHECK_EQUAL(5U, this->num_known_peers());
+    this->send_transitional_configuration(4, 1, 0, 1, 0, 5, 4);
+    this->send_stable_configuration(4, 1, 1, 1, 1, 4);
+  }
+
+  void JointConsensusDeleteCurrentLeaderFromFollowerWhileLogSyncPending()
+  {
+    // As FOLLOWER, get a transitional config from the leader
+    BOOST_CHECK(this->cm->configuration().is_stable());
+    BOOST_CHECK_EQUAL(5U, this->num_known_peers());
+    uint64_t term=1;
+    this->become_follower_with_vote_request(term, 0, 0, 4);
+    uint64_t log_index=this->l.index_end();
+    uint64_t commit_index=this->protocol->commit_index();
+    {
+      append_entry_request_builder aeb;
+      aeb.recipient_id(0).term_number(term).leader_id(4).log_index_begin(log_index).previous_log_term(term).leader_commit_index_end(commit_index);
+      {
+        log_entry_builder leb;
+        leb.term(term).cluster_time(23432343).data("1");
+        aeb.entry(leb.finish());
+      }
+      auto msg = aeb.finish();
+      this->protocol->on_append_entry_request(std::move(msg), this->now);
+    }
+    {
+      // Transitional entry removing server 4
+      append_entry_request_builder aeb;
+      aeb.recipient_id(0).term_number(term).leader_id(4).log_index_begin(log_index+1).previous_log_term(term).leader_commit_index_end(commit_index);
+      {
+        log_entry_builder leb;
+        {       
+          auto cb = leb.term(term).cluster_time(23432343).configuration();
+          this->add_servers(cb.from(), 5);
+          this->add_servers(cb.to(), 4);
+        }
+        aeb.entry(leb.finish());
+      }
+      auto msg = aeb.finish();
+      this->protocol->on_append_entry_request(std::move(msg), this->now);
+    }
+    BOOST_CHECK(this->cm->configuration().is_transitional());
+    {
+      auto & le(this->l.entry(this->l.index_end()-1));
+      BOOST_CHECK(log_entry_traits::is_configuration(&le));
+      BOOST_CHECK_EQUAL(5U, simple_configuration_description_traits::size(&configuration_description_traits::from(&log_entry_traits::configuration(&le))));
+      BOOST_CHECK_EQUAL(4U, simple_configuration_description_traits::size(&configuration_description_traits::to(&log_entry_traits::configuration(&le))));
+    }
+    {
+      // Stable entry removing server 4
+      append_entry_request_builder aeb;
+      aeb.recipient_id(0).term_number(term).leader_id(4).log_index_begin(log_index+2).previous_log_term(term).leader_commit_index_end(commit_index);
+      {
+        log_entry_builder leb;
+        {       
+          auto cb = leb.term(term).cluster_time(23432343).configuration();
+          this->add_servers(cb.from(), 4);
+          this->add_servers(cb.to(), 0);
+        }
+        aeb.entry(leb.finish());
+      }
+      auto msg = aeb.finish();
+      this->protocol->on_append_entry_request(std::move(msg), this->now);
+    }
+    BOOST_CHECK(this->cm->configuration().is_stable());
+    {
+      auto & le(this->l.entry(this->l.index_end()-1));
+      BOOST_CHECK(log_entry_traits::is_configuration(&le));
+      BOOST_CHECK_EQUAL(4U, simple_configuration_description_traits::size(&configuration_description_traits::from(&log_entry_traits::configuration(&le))));
+      BOOST_CHECK_EQUAL(0U, simple_configuration_description_traits::size(&configuration_description_traits::to(&log_entry_traits::configuration(&le))));
+    }
+    BOOST_CHECK_EQUAL(0U, this->comm.q.size());
+    this->protocol->on_log_sync(3);
+    BOOST_CHECK_EQUAL(1U, this->protocol->current_term());
+    BOOST_CHECK_EQUAL(23432343U, this->protocol->cluster_time());
+    BOOST_CHECK_EQUAL(raft_type::FOLLOWER, this->protocol->get_state());
+    BOOST_REQUIRE_EQUAL(3U, this->comm.q.size());
+    for(std::size_t i=0; i<3; ++i) {
+      BOOST_CHECK_EQUAL(0U, append_entry_response_traits::recipient_id(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+      BOOST_CHECK_EQUAL(1U, append_entry_response_traits::term_number(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+      BOOST_CHECK_EQUAL(1U, append_entry_response_traits::request_term_number(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+      BOOST_CHECK_EQUAL(i, append_entry_response_traits::index_begin(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+      BOOST_CHECK_EQUAL(i+1, append_entry_response_traits::index_end(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+      BOOST_CHECK(append_entry_response_traits::success(boost::get<append_entry_response_arg_type>(this->comm.q.back())));
+      this->comm.q.pop_back();
+    }
   }
 
   void CandidateVoteRequestAtSameTerm()
@@ -3487,7 +3920,7 @@ public:
 
     // We use a brittle implementation detail here; vote response generated before vote requests.
     // Don't be surprised if this breaks some day.
-    this->protocol->on_log_header_sync(this->now);
+    this->log_header_write_.callback_(this->now);
     BOOST_CHECK(!this->protocol->log_header_sync_required());
     BOOST_CHECK_EQUAL(this->num_known_peers(), this->comm.q.size());
     BOOST_CHECK_EQUAL(0U, vote_response_traits::peer_id(boost::get<vote_response_arg_type>(this->comm.q.back())));
@@ -3530,7 +3963,7 @@ public:
     }
 
     // Header sync will send vote requests
-    this->protocol->on_log_header_sync(this->now);
+    this->log_header_write_.callback_(this->now);
     BOOST_CHECK(!this->protocol->log_header_sync_required());
     BOOST_CHECK_EQUAL(4U, this->comm.q.size());
     uint32_t expected = 1;
@@ -3684,6 +4117,30 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(TemplatedAppendEntriesTruncateUncommitted, _TestTy
 {
   RaftTestBase<_TestType> t;
   t.AppendEntriesTruncateUncommitted();
+}
+
+BOOST_AUTO_TEST_CASE_TEMPLATE(AppendEntriesTruncateUncommittedAdditionalEntriesDuringTruncate, _TestType, test_types)
+{
+  RaftTestBase<_TestType> t;
+  t.AppendEntriesTruncateUncommittedAdditionalEntriesDuringTruncate();
+}
+
+BOOST_AUTO_TEST_CASE_TEMPLATE(AppendEntriesTruncateUncommittedLoseContactWithLeaderDuringTruncate, _TestType, test_types)
+{
+  RaftTestBase<_TestType> t;
+  t.AppendEntriesTruncateUncommittedLoseContactWithLeaderDuringTruncate();
+}
+
+BOOST_AUTO_TEST_CASE_TEMPLATE(AppendEntriesTruncateUncommittedBecomeLeaderDuringTruncate, _TestType, test_types)
+{
+  RaftTestBase<_TestType> t;
+  t.AppendEntriesTruncateUncommittedBecomeLeaderDuringTruncate();
+}
+
+BOOST_AUTO_TEST_CASE_TEMPLATE(AppendEntriesTruncateUncommittedNewTermDuringTruncate, _TestType, test_types)
+{
+  RaftTestBase<_TestType> t;
+  t.AppendEntriesTruncateUncommittedNewTermDuringTruncate();
 }
 
 BOOST_AUTO_TEST_CASE_TEMPLATE(TemplatedFollowerToCandidateToFollower, _TestType, test_types)
@@ -3876,6 +4333,24 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(TemplatedJointConsensusAddServerLostLeadershipSucc
 {
   RaftTestBase<_TestType> t;
   t.JointConsensusAddServerLostLeadershipSuccess();
+}
+
+BOOST_AUTO_TEST_CASE_TEMPLATE(TemplatedJointConsensusDeleteCurrentLeader, _TestType, test_types)
+{
+  RaftTestBase<_TestType> t;
+  t.JointConsensusDeleteCurrentLeader();
+}
+
+BOOST_AUTO_TEST_CASE_TEMPLATE(TemplatedJointConsensusDeleteCurrentLeaderFromFollower, _TestType, test_types)
+{
+  RaftTestBase<_TestType> t;
+  t.JointConsensusDeleteCurrentLeaderFromFollower();
+}
+
+BOOST_AUTO_TEST_CASE_TEMPLATE(TemplatedJointConsensusDeleteCurrentLeaderFromFollowerWhileLogSyncPending, _TestType, test_types)
+{
+  RaftTestBase<_TestType> t;
+  t.JointConsensusDeleteCurrentLeaderFromFollowerWhileLogSyncPending();
 }
 
 BOOST_AUTO_TEST_CASE_TEMPLATE(TemplatedCandidateVoteRequestAtSameTerm, _TestType, test_types)

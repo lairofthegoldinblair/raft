@@ -82,6 +82,10 @@ namespace raft {
 	::memcpy(ptr, &entry, sz);
 	return std::pair<raft::slice, raft::util::call_on_delete>(raft::slice(ptr, sz), [ptr]() { delete [] ptr; });
       }
+      static std::pair<const uint8_t * , raft::util::call_on_delete> deserialize_log_entry(std::pair<raft::slice, raft::util::call_on_delete> && b)
+      {
+        return std::make_pair(reinterpret_cast<const uint8_t *>(b.first.data()), std::move(b.second));
+      }
 
       static int32_t classify_log_entry_command(std::pair<const raft::fbs::log_entry_command * , raft::util::call_on_delete> && entry)
       {
